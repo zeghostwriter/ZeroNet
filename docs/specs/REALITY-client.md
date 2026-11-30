@@ -4,7 +4,9 @@ Target: a Rust client speaking **XTLS REALITY** to an Xray-core server.
 Primary protocol version analyzed: Xray-core **v26.9.9** source in this repo, with explicit
 notes for **v26.3.27**-era server behavior (the version this project targets).
 
-All citations are relative to the `reference/` directory:
+All citations are relative to `reference/` in the Zray-Core checkout. That directory holds
+the upstream source checkouts the comparison was made against (Xray-core, REALITY, shoes,
+sing-box), one subdirectory per project, keyed by the tags in the table:
 
 | Tag | Path | What it is |
 |-----|------|------------|

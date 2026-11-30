@@ -6,11 +6,11 @@ byte-controlled ClientHello (REALITY/uTLS style) and (b) complete the handshake 
 layer against a normal TLS 1.3 server. Scoped to the REALITY substrate only (PLAN-01
 Decision 2): no PSK/resumption, no client auth, no renegotiation, no 0-RTT.
 
-Primary source: the working minimal stack in
-`reference/shoes/src/reality/` (Rust).
-Normative cross-check: Go's TLS 1.3 fork in
-`reference/REALITY/` (this is what Xray
+Primary source: the working minimal stack in `reference/shoes/src/reality/` (Rust).
+Normative cross-check: Go's TLS 1.3 fork in `reference/REALITY/` (this is what Xray
 REALITY servers run).
+Both paths are relative to the `reference/` directory in the Zray-Core checkout, which
+holds upstream source checkouts (Xray-core, REALITY, shoes, sing-box), one per project.
 
 Citations below use:
 - `shoes/<file>:<line>` = `reference/shoes/src/reality/<file>`

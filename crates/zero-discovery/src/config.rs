@@ -45,8 +45,8 @@ pub const BALANCER_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 /// The shaped variants `evasion = "auto"` adds after each link's plain one:
 /// [`EMPTY_RECORD`], then TCP segments of 40-80 bytes.
 ///
-/// Which one gets through depends on the day. From Center, segments of 40-80
-/// got 10 of 10 through a throttled Cloudflare edge on 2026-09-28; on
+/// Which one gets through depends on the day. From inside Iran, segments of
+/// 40-80 got 10 of 10 through a throttled Cloudflare edge on 2026-09-28; on
 /// 2026-10-07 they got 0 of 2 and the empty record got 2 of 2. Both stay, the
 /// balancer's probes keep whichever works, and every variant is one more
 /// outbound to probe, so there are two and not a sweep.

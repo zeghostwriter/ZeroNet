@@ -146,6 +146,15 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.zero-tun]
 opt-level = 3
+# The framing and transport crates are the proxy's own hot loop (every byte is
+# read, split, framed and copied there), so they are built like the packet
+# stack. The benchmark measures the same speed within noise today, but that is
+# on a fast loopback; on a lossy mobile link every instruction in the per-byte
+# loop is time the client waits on.
+[profile.release.package.zero-protocol]
+opt-level = 3
+[profile.release.package.zero-transport]
+opt-level = 3
 
 # Mobile libraries (crates/zray-mobile/build-android.sh). Identical to release
 # except that panics unwind: the library lives inside someone else's process,

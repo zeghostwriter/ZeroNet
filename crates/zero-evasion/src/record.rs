@@ -42,6 +42,8 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::urgent::RecordVersion;
+
 /// The version written into the first record's header.
 const VERSION: [u8; 2] = [0x03, 0x04];
 /// Bytes of the stream that matter: the type and the two version bytes.
@@ -60,7 +62,15 @@ impl<S> RecordVersionStream<S> {
     pub fn new(inner: S) -> Self {
         Self { inner, sent: 0 }
     }
+
+    /// The stream inside, for a wrapper that sends the front of the hello
+    /// itself and then hands the rest to this one.
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
 }
+
+
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for RecordVersionStream<S> {
     fn poll_write(
@@ -81,7 +91,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RecordVersionStream<S> {
         // A copy, so a write that comes back pending is made again from the
         // caller's untouched bytes.
         let mut patched = buf.to_vec();
-        patched[1..HEADER].copy_from_slice(&VERSION);
+        patched[1..HEADER].copy_from_slice(&RecordVersion::Default.bytes());
         let polled = Pin::new(&mut this.inner).poll_write(cx, &patched);
         if let Poll::Ready(Ok(n)) = &polled {
             this.sent += n;

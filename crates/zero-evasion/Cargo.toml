@@ -10,7 +10,6 @@ tokio = { workspace = true }
 bytes = { workspace = true }
 rand = { workspace = true }
 libc = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 # `test-util` gives the paused clock the keepalive tests need: shaping is

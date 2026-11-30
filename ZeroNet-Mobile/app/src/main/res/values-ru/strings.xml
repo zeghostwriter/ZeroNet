@@ -428,7 +428,7 @@
     <string name="settings_engine">Движок</string>
     <string name="settings_engine_hint">Ядро с открытым кодом, которое управляет подключением</string>
     <string name="settings_licences">Лицензии открытого кода</string>
-    <string name="settings_licences_hint">ZeroNet — свободное ПО под лицензией MIT</string>
+    <string name="settings_licences_hint">ZeroNet — свободное ПО под лицензией GNU GPL v3</string>
     <string name="licences_body">ZeroNet построен на этих проектах.</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

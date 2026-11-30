@@ -1,8 +1,8 @@
 //! Warm carriers: one connection per outbound opened ahead of need.
 //!
 //! On a slow, high-latency path the handshakes, not the bandwidth, are what
-//! a new connection costs. Measured from Center on 2026-09-28 through WARP
-//! and then a Cloudflare Worker: 0.87 s to the first byte on a new
+//! a new connection costs. Measured from inside Iran on 2026-09-28 through
+//! WARP and then a Cloudflare Worker: 0.87 s to the first byte on a new
 //! connection, 0.21 s on one already open — TCP through the tunnel, TLS and
 //! the WebSocket upgrade are three round trips before anything useful.
 //!

@@ -23,13 +23,13 @@
 //! The filter saw an allowed name first; the server only ever saw the real
 //! one. The price is the resend: the kernel only sends the real hello once
 //! the server has said it is missing, about one round trip more per
-//! connection (0.3 s from Center, where the whole plain handshake takes
+//! connection (0.3 s from inside Iran, where the whole plain handshake takes
 //! 0.35 s). So this is something to use where it is needed, not a default:
 //! `crate::choice` keeps it for the servers that need it.
 //!
-//! Measured 2026-10-07 from Center (Zi-Tel) against Cloudflare's edge, 2 tries
-//! each: `x.pages.dev` 0 as is and 2 this way, `engage.cloudflareclient.com`
-//! 0 and 2, `api.cloudflareclient.com` 0 and 1.
+//! Measured 2026-10-07 on an Iranian mobile network (Zi-Tel) against
+//! Cloudflare's edge, 2 tries each: `x.pages.dev` 0 as is and 2 this way,
+//! `engage.cloudflareclient.com` 0 and 2, `api.cloudflareclient.com` 0 and 1.
 //!
 //! Two rules the measurements gave:
 //!
@@ -229,7 +229,7 @@ pub(crate) fn draw_wildcards(name: &mut [u8]) {
 /// quarter of a round trip after the first such report in case the hole is
 /// only reordering, but marks the hole lost at once from the third report on
 /// (its reordering threshold). Three pieces take that wait off every decoy
-/// connection: about 40 ms in a trace from Center, where a round trip is
+/// connection: about 40 ms in a trace from inside Iran, where a round trip is
 /// about 170 ms.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const TAIL_PIECES: u8 = 3;

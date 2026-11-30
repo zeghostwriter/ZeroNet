@@ -440,7 +440,7 @@
     <string name="settings_engine">المحرّك</string>
     <string name="settings_engine_hint">النواة مفتوحة المصدر التي تُشغّل الاتصال</string>
     <string name="settings_licences">تراخيص المصدر المفتوح</string>
-    <string name="settings_licences_hint">ZeroNet برنامج حر بموجب رخصة MIT</string>
+    <string name="settings_licences_hint">ZeroNet برنامج حر بموجب رخصة GNU GPL v3</string>
     <string name="licences_body">بُني ZeroNet على هذه المشاريع.</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

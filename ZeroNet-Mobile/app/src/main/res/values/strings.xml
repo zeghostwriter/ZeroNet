@@ -476,7 +476,7 @@
     <string name="settings_engine">Engine</string>
     <string name="settings_engine_hint">The open-source core that runs the connection</string>
     <string name="settings_licences">Open-source licences</string>
-    <string name="settings_licences_hint">ZeroNet is free software under the MIT License</string>
+    <string name="settings_licences_hint">ZeroNet is free software under the GNU GPL v3</string>
     <string name="licences_body">ZeroNet is built on these projects.</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

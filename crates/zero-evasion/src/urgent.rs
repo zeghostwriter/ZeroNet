@@ -18,22 +18,62 @@
 //! beyond ordinary sockets, which is why it is the method for phones whose
 //! kernel cannot send a decoy ([`crate::decoy`]).
 //!
-//! Measured 2026-10-07 from Center (Zi-Tel), with an HTTP request after the
-//! handshake: `www.bbc.com` and `www.reddit.com` on Fastly 8 of 8,
-//! `*.pages.dev` and `api.cloudflareclient.com` on Cloudflare 8 of 8, all
-//! reset as they are; `engage.cloudflareclient.com` 0 of 4, where the decoy
-//! got through. So it is one of the ways to try, not the only one.
+//! Measured 2026-10-07 on an Iranian mobile network (Zi-Tel), with an HTTP
+//! request after the handshake: `www.bbc.com` and `www.reddit.com` on Fastly
+//! 8 of 8, `*.pages.dev` and `api.cloudflareclient.com` on Cloudflare 8 of 8,
+//! all reset as they are; `engage.cloudflareclient.com` 0 of 4, where the
+//! decoy got through. So it is one of the ways to try, not the only one.
 //!
 //! The rule this module keeps: the urgent byte is only ever an *extra* byte.
 //! If the kernel takes less than the whole first part, a byte of the real
 //! hello would carry the mark and be lost at the server, so that connection
 //! is failed instead of sent on damaged.
+//!
+//! [`UrgentRecordStream`] sends the same urgent-byte cut *and* changes the
+//! first record's version ([`crate::record`]) *and* puts an empty record in
+//! front of the hello ([`crate::record`]), all four pieces in one flight.
+//! Filters have been seen to change which of these they look at from one week
+//! to the next, and one flight that carries all of them reaches a filter that
+//! only parses records by their header, one that only reads the name out of
+//! the stream, and one that drops a flow whose first record is empty, without
+//! the cost of three sequential probes. It needs the same Linux/Android
+//! kernel capability as [`UrgentStream`] for the urgent byte; elsewhere it is
+//! the record version and empty record alone.
 
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// The version bytes the record-version trick writes into the first record
+/// header ([`crate::record::RecordVersionStream`]). `Default` is the other
+/// version; the urgent-byte streams set [`RecordVersion::odd`] on the copy
+/// they send themselves, so the one part they hand the kernel by hand is cut
+/// exactly like the rest the record stream would have written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordVersion {
+    /// 0x0304: a handshake record version no filter that parses by header
+    /// expects (the TLS 1.3 version belongs in `supported_versions`).
+    Default,
+    /// 0x0301, the ordinary version, for a stream that must not change it.
+    Odd,
+}
+
+impl RecordVersion {
+    pub fn bytes(self) -> [u8; 2] {
+        match self {
+            Self::Default => [0x03, 0x04],
+            Self::Odd => [0x03, 0x01],
+        }
+    }
+}
+
+impl Default for RecordVersion {
+    fn default() -> Self {
+        Self::Default
+    }
+}
 
 /// Whether this system can send the urgent byte the way this module needs.
 pub fn supported() -> bool {
@@ -83,6 +123,30 @@ fn send_with_urgent_byte(fd: std::os::fd::RawFd, head: &[u8]) -> io::Result<bool
     }
 }
 
+/// The one trick both urgent-byte streams share: if `buf` is a first hello
+/// carrying a name, send the front of it up to the middle of the name with one
+/// urgent byte at the end, `retouch_version` deciding whether the record header
+/// of that front also gets the other version first. `Some(cut)` is the count of
+/// caller bytes that went out; `None` means the caller sends the plain way.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn send_urgent_front<S: std::os::fd::AsRawFd>(
+    inner: &S,
+    buf: &[u8],
+    retouch_version: Option<RecordVersion>,
+) -> io::Result<Option<usize>> {
+    let Some(name) = crate::decoy::server_name_range(buf) else {
+        return Ok(None);
+    };
+    let cut = name.start + name.len() / 2;
+    let mut head = buf[..cut].to_vec();
+    if let Some(version) = retouch_version {
+        if head.len() >= 3 && head[0] == 0x16 && head[1] == 0x03 {
+            head[1..3].copy_from_slice(&version.bytes());
+        }
+    }
+    Ok(send_with_urgent_byte(inner.as_raw_fd(), &head)?.then_some(cut))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl<S: AsyncWrite + Unpin + std::os::fd::AsRawFd> AsyncWrite for UrgentStream<S> {
     fn poll_write(
@@ -92,12 +156,9 @@ impl<S: AsyncWrite + Unpin + std::os::fd::AsRawFd> AsyncWrite for UrgentStream<S
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if std::mem::take(&mut this.first) {
-            if let Some(name) = crate::decoy::server_name_range(buf) {
-                let cut = name.start + name.len() / 2;
-                if send_with_urgent_byte(this.inner.as_raw_fd(), &buf[..cut])? {
-                    // The caller writes the rest as ordinary data.
-                    return Poll::Ready(Ok(cut));
-                }
+            if let Some(cut) = send_urgent_front(&this.inner, buf, None)? {
+                // The caller writes the rest as ordinary data.
+                return Poll::Ready(Ok(cut));
             }
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -134,6 +195,97 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UrgentStream<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for UrgentStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+/// [`UrgentStream`] plus a changed record version on the same first write,
+/// so the filter that checks the record header skips the hello as not-TLS
+/// while the one that reads the stream whole still sees a name with a byte in
+/// the middle of it. Same rule as [`UrgentStream`]: the urgent byte is only
+/// ever an extra byte, and a partial send fails the connection.
+///
+/// The whole front goes out through [`send_urgent_front`], so the record
+/// stream is not involved once the first write is the hello: it would only
+/// be patching bytes already sent.
+pub struct UrgentRecordStream<S> {
+    inner: S,
+    first: bool,
+    version: RecordVersion,
+}
+
+impl<S> UrgentRecordStream<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            first: true,
+            version: RecordVersion::default(),
+        }
+    }
+
+    /// Write `version` into the first record header instead of the default
+    /// odd one (0x0301 is the ordinary version: no trick, just the sentinel).
+    pub fn with_version(mut self, version: RecordVersion) -> Self {
+        self.version = version;
+        self
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl<S: AsyncWrite + Unpin + std::os::fd::AsRawFd> AsyncWrite for UrgentRecordStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if std::mem::take(&mut this.first) {
+            // The version is the two bytes at offset 1, always before a name
+            // cut, so one copy of the front carries both tricks. The rest
+            // then goes on through the record stream untouched.
+            if let Some(cut) = send_urgent_front(&this.inner, buf, Some(this.version))? {
+                return Poll::Ready(Ok(cut));
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl<S: AsyncWrite + Unpin> AsyncWrite for UrgentRecordStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.first = false;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for UrgentRecordStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -410,7 +410,7 @@
     <string name="settings_engine">引擎</string>
     <string name="settings_engine_hint">运行连接的开源核心</string>
     <string name="settings_licences">开源许可</string>
-    <string name="settings_licences_hint">ZeroNet 是遵循 MIT 许可证的自由软件</string>
+    <string name="settings_licences_hint">ZeroNet 是遵循 GNU GPL v3 许可证的自由软件</string>
     <string name="licences_body">ZeroNet 基于以下项目构建。</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

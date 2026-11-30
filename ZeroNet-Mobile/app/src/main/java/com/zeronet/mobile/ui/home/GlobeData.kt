@@ -151,7 +151,7 @@ fun lerpLongitude(from: Float, to: Float, t: Float): Float {
     return from + delta * t
 }
 
-/** A coarse point for Center, standing for Iran (most users are near it): a fixed public value, never read from the device. The country's label point otherwise. */
+/** A coarse point near Iran's centre, standing for the country (most users are near it): a fixed public value, never read from the device. The country's label point otherwise. */
 private val CAPITAL_OVERRIDES = mapOf("IR" to LatLon(35.7f, 51.4f))
 
 /**

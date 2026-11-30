@@ -386,7 +386,10 @@ mod tests {
     fn http_accounts_turn_password_auth_on() {
         let inbound = |settings: serde_json::Value| {
             let config = serde_json::json!({
-                "inbounds": [{"listen": "0.0.0.0", "port": 10809, "protocol": "http", "settings": settings}],
+                // The owner added the rule that a no-auth proxy may not
+                // listen on a reachable address; this test is about auth, so
+                // it binds loopback.
+                "inbounds": [{"listen": "127.0.0.1", "port": 10809, "protocol": "http", "settings": settings}],
                 "outbounds": [{"protocol": "freedom"}]
             });
             parse_config(&config).map(|(config, _)| config.inbounds[0].socks_auth.clone())

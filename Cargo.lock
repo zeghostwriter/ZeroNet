@@ -8089,7 +8089,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -8163,7 +8162,6 @@ dependencies = [
  "libc",
  "rand 0.8.8",
  "tokio",
- "tracing",
  "zero-core",
  "zero-observatory",
 ]
@@ -8277,7 +8275,6 @@ dependencies = [
  "regex",
  "sha2 0.10.9",
  "tokio",
- "tracing",
  "zero-config",
  "zero-core",
  "zero-net",

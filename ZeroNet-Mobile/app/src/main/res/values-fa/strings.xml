@@ -461,7 +461,7 @@
     <string name="settings_engine">موتور</string>
     <string name="settings_engine_hint">هسته‌ی متن‌بازی که اتصال را اجرا می‌کند</string>
     <string name="settings_licences">مجوزهای متن‌باز</string>
-    <string name="settings_licences_hint">زیرونت نرم‌افزار آزاد با مجوز MIT است</string>
+    <string name="settings_licences_hint">زیرونت نرم‌افزار آزاد با مجوز GNU GPL v3 است</string>
     <string name="licences_body">زیرونت روی این پروژه‌ها ساخته شده است.</string>
 
     <!-- Settings search keywords -->

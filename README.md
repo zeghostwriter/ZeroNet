@@ -91,6 +91,12 @@
 
 </div>
 
+### 📜 مجوز
+
+زیرونت به همراه هسته‌ی آن، برنامه‌ی دسکتاپ و اپ اندروید، نرم‌افزار آزاد است و تحت مجوز
+[GNU GPL v3](https://www.gnu.org/licenses/gpl-3.0.html) منتشر می‌شود (متن کامل در فایل `LICENSE`).
+اگر آن را پخش یا تغییر بدهید، نسخه‌ی شما هم باید GPL بماند. کتابخانه‌های شخص ثالث مجوز خودشان را دارند.
+
 ```sh
 cargo run --release -p zeronet-tui        # desktop app
 cd ZeroNet-Mobile && ./gradlew assembleRelease   # Android (see ZeroNet-Mobile/README.md)
@@ -202,6 +208,8 @@ the release (`.github/workflows/release.yml`).
 
 ### License
 
-GPL-3.0-only, for the core, the desktop client and the Android app (see `LICENSE`).
-Third-party components keep their own licences; the app's notices are under
-`ZeroNet-Mobile/app/src/main/assets/licenses/`.
+ZeroNet is free software, for the core, the desktop client and the Android app,
+released under the [GNU GPL v3](https://www.gnu.org/licenses/gpl-3.0.html) (the
+full text is in `LICENSE`). Anything you redistribute or modify from it has to
+stay under the GPL too. Third-party components keep their own licences; the
+app's notices are under `ZeroNet-Mobile/app/src/main/assets/licenses/`.

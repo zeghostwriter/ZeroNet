@@ -431,8 +431,12 @@ fn hides_behind_own_handshake(stream: &StreamSettings) -> bool {
 /// what the caller found about the decoy.
 fn ways_towards(peer: SocketAddr, empty_ok: bool, decoy: bool) -> zero_evasion::choice::Have {
     let odd = !crate::cdn_check::is_cloudflare_ip(peer.ip());
+    let urgent = odd && zero_evasion::urgent::supported();
+    // The one-flight way also opens with an empty record, so it is offered
+    // under the same condition as the empty record alone.
     zero_evasion::choice::Have {
-        urgent: odd && zero_evasion::urgent::supported(),
+        urgent,
+        urgent_record: urgent && empty_ok,
         record: odd,
         empty: odd && empty_ok,
         fast: false,
@@ -591,6 +595,16 @@ fn shaped_with(
                 ))
             }
             (Some(Way::Urgent), ..) => return boxed(zero_evasion::UrgentStream::new(tcp)),
+            (Some(Way::UrgentRecord), SniMethod::Auto, Some(peer)) => {
+                return boxed(choice::Watched::new(
+                    zero_evasion::UrgentRecordStream::new(tcp),
+                    peer,
+                    Way::UrgentRecord,
+                ))
+            }
+            (Some(Way::UrgentRecord), ..) => {
+                return boxed(zero_evasion::UrgentRecordStream::new(tcp))
+            }
             (Some(Way::Record), SniMethod::Auto, Some(peer)) => {
                 *hello_version = Some(ODD_HELLO_VERSION);
                 return boxed(choice::Watched::new(
@@ -2345,8 +2359,9 @@ pub async fn connect_over(
 ///
 /// That takes a protocol whose header is plain bytes after the upgrade
 /// (VLESS without Vision or encryption, Trojan), over TLS with a WebSocket or
-/// HTTPUpgrade transport, without Mux. Measured from Center on 2026-09-28,
-/// the handshakes are most of a new connection's cost on a chained CDN path:
+/// HTTPUpgrade transport, without Mux. Measured from inside Iran on
+/// 2026-09-28, the handshakes are most of a new connection's cost on a chained
+/// CDN path:
 /// 0.87 s to the first byte on a new connection against 0.21 s on an open one.
 pub fn warmable(outbound: &Outbound) -> bool {
     let plain_header = match &outbound.protocol {

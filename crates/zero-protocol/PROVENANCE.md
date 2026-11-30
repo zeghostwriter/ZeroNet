@@ -1,6 +1,6 @@
 # Provenance
 
-- License: MIT, inherited from the workspace.
+- License: GPL-3.0-only, inherited from the workspace.
 - Implementation: original protocol framing and stream adapters for VLESS,
   Trojan, legacy Shadowsocks AEAD TCP, VMess AEAD TCP, AnyTLS v2,
   SOCKS5/HTTP, and Vision.

@@ -157,7 +157,7 @@ pub enum AntiSanctionDns {
     /// relaying provider wins.
     Auto,
     /// The only provider that relayed Google and AI services when measured
-    /// from Center (FANAP) on 2026-09-28.
+    /// on an Iranian fixed-line network (FANAP) on 2026-09-28.
     Bertina,
     Shecan,
     Electro,

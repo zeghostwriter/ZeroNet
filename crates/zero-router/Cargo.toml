@@ -8,7 +8,6 @@ license.workspace = true
 zero-core = { workspace = true }
 zero-config = { workspace = true }
 zero-net = { workspace = true }
-tracing = { workspace = true }
 aho-corasick = { workspace = true }
 regex = { workspace = true }
 ipnet = { workspace = true }

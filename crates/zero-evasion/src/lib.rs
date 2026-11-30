@@ -28,4 +28,4 @@ pub use record::{EmptyRecordStream, RecordVersionStream};
 pub use sni_desync::{
     build_fake_client_hello, has_raw_socket_capability, inject_fake_client_hello, SniDesyncConfig,
 };
-pub use urgent::{ReadPastMark, UrgentStream};
+pub use urgent::{ReadPastMark, RecordVersion, UrgentRecordStream, UrgentStream};

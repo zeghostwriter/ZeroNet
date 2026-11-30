@@ -416,7 +416,7 @@
     <string name="settings_engine">Motor</string>
     <string name="settings_engine_hint">Bağlantıyı çalıştıran açık kaynaklı çekirdek</string>
     <string name="settings_licences">Açık kaynak lisansları</string>
-    <string name="settings_licences_hint">ZeroNet, MIT Lisansı altında ücretsiz bir yazılımdır</string>
+    <string name="settings_licences_hint">ZeroNet, GNU GPL v3 Lisansı altında ücretsiz bir yazılımdır</string>
     <string name="licences_body">ZeroNet bu projeler üzerine kuruludur.</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

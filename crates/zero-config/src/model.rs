@@ -679,8 +679,8 @@ impl FragmentConfig {
     ///
     /// A filter that reads the server name out of the first record of a
     /// connection finds a record with nothing in it and lets the rest go.
-    /// Measured 2026-10-07 from Center (Zi-Tel) against Cloudflare's edge:
-    /// names that are dropped as is (`api.cloudflareclient.com`,
+    /// Measured 2026-10-07 on an Iranian mobile network (Zi-Tel) against
+    /// Cloudflare's edge: names that are dropped as is (`api.cloudflareclient.com`,
     /// `*.pages.dev`) completed the handshake 2 of 2 this way, while TCP
     /// segments of 40 bytes and plain record re-framing got 0 of 2. It costs
     /// five bytes and no delay. Cloudflare accepts the empty record; not
@@ -732,10 +732,10 @@ impl FragmentConfig {
 impl Default for FragmentConfig {
     fn default() -> Self {
         // Plain TCP segments of the first write, 40-80 bytes, 1 ms apart.
-        // Measured 2026-09-28 from Center (FANAP) against a throttled
-        // workers.dev edge: `tlshello` record re-framing got 0 of 3 through,
-        // this got 3 of 3; with no gap the pieces coalesce into one segment
-        // and fail, and pieces of 200+ bytes got 1 of 3.
+        // Measured 2026-09-28 on an Iranian fixed-line network (FANAP) against
+        // a throttled workers.dev edge: `tlshello` record re-framing got 0 of 3
+        // through, this got 3 of 3; with no gap the pieces coalesce into one
+        // segment and fail, and pieces of 200+ bytes got 1 of 3.
         Self {
             packets: FragmentPackets::Range { from: 1, to: 1 },
             length: RangeU32::new(40, 80),

@@ -20,7 +20,7 @@
 //! the first device's MASQUE tunnel. Cloudflare places a MASQUE exit where the
 //! user is (Iran, for a user in Iran, which sanctioned services refuse); the
 //! inner session arrives from Cloudflare's own network abroad and is given an
-//! exit located there. Measured from Center it is as fast as the MASQUE
+//! exit located there. Measured from inside Iran it is as fast as the MASQUE
 //! tunnel alone. A device enrolled for MASQUE cannot do this itself: its
 //! WireGuard half reaches only Cloudflare's own sites.
 //!
@@ -312,7 +312,7 @@ async fn send_through(
 /// dropped. So the hello goes out behind one empty TLS record
 /// (`FragmentPolicy::empty_record`), which Cloudflare's edge accepts and
 /// which got the handshake through on 6 of 6 addresses where the plain one
-/// got 0 of 6 (Center, 2026-10-07). The relay's `workers.dev` name is
+/// got 0 of 6 (inside Iran, 2026-10-07). The relay's `workers.dev` name is
 /// throttled the same way and is served by the same edge, so it takes the
 /// same path.
 async fn send_direct(

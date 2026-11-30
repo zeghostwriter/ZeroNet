@@ -418,7 +418,7 @@
     <string name="settings_engine">بزوێنەر</string>
     <string name="settings_engine_hint">ئەو ناوکە سەرچاوە-کراوەیەی پەیوەندی دەگێڕێت</string>
     <string name="settings_licences">مۆڵەتە سەرچاوە-کراوەکان</string>
-    <string name="settings_licences_hint">ZeroNet نەرمەکاڵایەکی ئازادە لەژێر MIT</string>
+    <string name="settings_licences_hint">ZeroNet نەرمەکاڵایەکی ئازادە لەژێر GNU GPL v3</string>
     <string name="licences_body">ZeroNet لەسەر ئەم پڕۆژانە بنیاتنراوە.</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

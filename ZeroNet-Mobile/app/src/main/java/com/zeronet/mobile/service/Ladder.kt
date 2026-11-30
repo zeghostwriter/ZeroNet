@@ -20,7 +20,7 @@ import com.zeronet.mobile.model.EvasionLevel
  * When there is a WARP account it goes **first**, before even the known
  * servers: WARP inside WARP exits abroad, so sites that refuse Iranian
  * addresses work, and it does not depend on public servers that come and go
- * (or see the traffic). Measured from Center it was also the quickest way
+ * (or see the traffic). Measured from inside Iran it was also the quickest way
  * out. The other rungs are its fallback, in their usual order.
  *
  * A network remembers the rung that last worked, and the next connection

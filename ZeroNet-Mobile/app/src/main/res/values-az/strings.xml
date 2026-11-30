@@ -417,7 +417,7 @@
     <string name="settings_engine">Mühərrik</string>
     <string name="settings_engine_hint">Bağlantını idarə edən açıq mənbəli nüvə</string>
     <string name="settings_licences">Açıq mənbə lisenziyaları</string>
-    <string name="settings_licences_hint">ZeroNet MIT lisenziyası altında pulsuz proqramdır</string>
+    <string name="settings_licences_hint">ZeroNet GNU GPL v3 lisenziyası altında pulsuz proqramdır</string>
     <string name="licences_body">ZeroNet bu layihələr üzərində qurulub.</string>
 
     <!-- Settings search keywords: extra words that find each card (both languages are searched). -->

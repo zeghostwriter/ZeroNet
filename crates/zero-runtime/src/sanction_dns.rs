@@ -2,8 +2,9 @@
 //!
 //! Anti-sanction DNS answers a sanctioned name (a Google developer page, an AI
 //! service) with the address of the provider's relay, so the site sees the
-//! relay rather than an Iranian address. Measured from Center (FANAP) on
-//! 2026-09-28 it is far less uniform than a fixed list suggests:
+//! relay rather than an Iranian address. Measured from an Iranian fixed-line
+//! network (FANAP) on 2026-09-28 it is far less uniform than a fixed list
+//! suggests:
 //!
 //! * only one provider (Bertina) relayed at all — `developer.android.com` and
 //!   `gemini.google.com` went from 403 to 200 through it;
@@ -376,8 +377,8 @@ mod tests {
         }
     }
 
-    /// The answers measured from Center on 2026-09-28, trimmed.
-    fn center() -> Vec<Measured> {
+    /// The answers measured from an Iranian fixed-line network on 2026-09-28, trimmed.
+    fn iran_fixed_line() -> Vec<Measured> {
         vec![
             // Honest: the services' real addresses; two Google names share one.
             measured(
@@ -426,7 +427,7 @@ mod tests {
 
     #[test]
     fn picks_the_relaying_resolver_and_rejects_the_broken_one() {
-        let state = choose(center());
+        let state = choose(iran_fixed_line());
         assert_eq!(state.chosen, Some(ip("193.186.32.32")));
         assert_eq!(state.relay, vec![ip("132.243.209.113")]);
         assert_eq!(
@@ -441,13 +442,13 @@ mod tests {
 
     #[test]
     fn one_company_sharing_an_address_is_not_a_relay() {
-        let honest = &center()[0];
+        let honest = &iran_fixed_line()[0];
         assert!(relay_addresses(&honest.answers).is_empty());
     }
 
     #[test]
     fn with_no_relay_anywhere_nothing_is_chosen() {
-        let mut measured = center();
+        let mut measured = iran_fixed_line();
         measured.remove(1);
         let state = choose(measured);
         assert_eq!(state.chosen, None);
@@ -562,8 +563,8 @@ mod tests {
             relaying("178.22.122.100", 90, "10.1.1.1", &["google", "docker"]),
         ]);
         assert_eq!(few.chosen, Some(ip("193.186.32.32")));
-        // The Center measurements: Shecan answered honestly, so it is passed over.
-        assert_eq!(choose(center()).chosen, Some(ip("193.186.32.32")));
+        // The Iranian fixed-line measurements: Shecan answered honestly, so it is passed over.
+        assert_eq!(choose(iran_fixed_line()).chosen, Some(ip("193.186.32.32")));
     }
 
     #[test]

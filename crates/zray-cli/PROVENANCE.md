@@ -1,6 +1,6 @@
 # Provenance
 
-- License: MIT, inherited from the workspace.
+- License: GPL-3.0-only, inherited from the workspace.
 - Implementation: original command-line wrapper and diagnostics.
 - It depends only on workspace crates and does not include quarantined
   reference code.
