@@ -1,0 +1,54 @@
+# ---- Rust / build output ----
+/target
+**/target/
+**/*.rs.bk
+*.log
+
+# ---- Fuzzing (regenerable artifacts & corpus) ----
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
+
+# ---- Local-only material ----
+/reference
+/local
+**/.git-backup
+**/*.git.bak
+
+# ---- AI tooling / assistant config (excluded from public repo) ----
+.zcodeignore
+.aider*
+.cursorrules
+.cursor/
+AGENTS.md
+CLAUDE.md
+.opencode/
+
+# ---- OS / editor noise ----
+.DS_Store
+.directory
+*.iml
+.idea/
+
+# ---- Local changelogs, plans, findings and idea notes (working memory, not shipped) ----
+# Commits, release notes and PR descriptions are where changelog writing lives.
+CHANGELOG*
+/notes/
+/plans/
+/research/
+/findings/
+/ideas/
+/docs/notes/
+/docs/plans/
+/docs/findings/
+/docs/research/
+**/*-plan.md
+**/*-notes.md
+**/*-findings.md
+**/*-ideas.md
+# The ignore file itself (root only, so nested ones keep working)
+/.gitignore
+.wrangler/
+
+# Throwaway build cache root used while testing; never part of the tree.
+tmpdisk/
