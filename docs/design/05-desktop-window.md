@@ -55,6 +55,18 @@ readout: the phase dot, the listener, a breathing waveform in the phase colour,
 and the uptime. The waveform is a breath, not a rate; nothing in the rail shows
 a number it did not observe.
 
+## The icon
+
+The window carries the same icon as the rest of the app: `packaging/icons/zeronet.png`,
+embedded at build time and handed to the window manager, so the title bar,
+taskbar and alt-tab entry all show the ZeroNet mark instead of a generic frame.
+
+The PNG is decoded in the binary itself (`decode_png` + `inflate` in
+`main.rs`): a zlib stream, the five PNG row filters, and the supported colour
+types. It is about 150 lines against a whole image crate, and a unit test pins
+several decoded pixels so a broken decoder fails the build rather than quietly
+drawing a garbled icon. There is one source image: the packaging icon.
+
 ## Keys
 
 | key | action |

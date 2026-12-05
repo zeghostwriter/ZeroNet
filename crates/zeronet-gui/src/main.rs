@@ -1776,13 +1776,321 @@ fn parse_launch() -> Launch {
     launch
 }
 
+/// The window's icon, decoded from the same PNG the packaging ships.
+///
+/// `packaging/icons/zeronet.png` is a square RGBA image, so it is embedded as
+/// is and decoded into the RGBA buffer egui wants for the window manager's
+/// icon. Only the PNG chunks needed to reassemble the pixels are read
+/// (IHDR, IDAT, PLTE/tRNS for a palette image); ancillary chunks are skipped.
+fn app_icon() -> egui::IconData {
+    match decode_png(ICON_PNG) {
+        Some((rgba, width, height)) => egui::IconData { rgba, width, height },
+        None => egui::IconData::default(),
+    }
+}
+
+const ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/zeronet.png");
+
+fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if bytes.get(..8)? != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut at = 8;
+    let (mut width, mut height, mut depth, mut color) = (0, 0, 0, 0);
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat = Vec::new();
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = bytes.get(at + 8..at + 8 + len)?;
+        match kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes(body[0..4].try_into().ok()?);
+                height = u32::from_be_bytes(body[4..8].try_into().ok()?);
+                depth = body[8];
+                color = body[9];
+                if body[12] != 0 {
+                    return None;
+                }
+            }
+            b"PLTE" => {
+                palette = body.as_chunks::<3>().0.to_vec();
+            }
+            b"tRNS" => trns = body.to_vec(),
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    let channels = match color {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    if depth != 8 {
+        return None;
+    }
+    let stride = width as usize * channels as usize;
+    let raw = inflate(&idat)?;
+    let mut pixels = Vec::with_capacity(stride * height as usize);
+    let mut prior = vec![0u8; stride];
+    for row in raw.chunks_exact(stride + 1) {
+        let filter = row[0];
+        let mut line = row[1..].to_vec();
+        for i in 0..stride {
+            let a = if i >= channels as usize { line[i - channels as usize] } else { 0 };
+            let b = prior[i];
+            let c = if i >= channels as usize { prior[i - channels as usize] } else { 0 };
+            let predict = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((a as u16 + b as u16) / 2) as u8,
+                4 => {
+                    let p = a as i16 + b as i16 - c as i16;
+                    let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
+                    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                }
+                _ => return None,
+            };
+            line[i] = line[i].wrapping_add(predict);
+        }
+        pixels.extend_from_slice(&line);
+        prior = line;
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for chunk in pixels.chunks_exact(channels as usize) {
+        let [r, g, b, a] = match color {
+            0 => [chunk[0], chunk[0], chunk[0], 255],
+            2 => [chunk[0], chunk[1], chunk[2], 255],
+            3 => {
+                let index = chunk[0] as usize;
+                let p = palette.get(index).copied().unwrap_or([0, 0, 0]);
+                [p[0], p[1], p[2], trns.get(index).copied().unwrap_or(255)]
+            }
+            4 => [chunk[0], chunk[0], chunk[0], chunk[1]],
+            _ => [chunk[0], chunk[1], chunk[2], chunk[3]],
+        };
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    Some((rgba, width, height))
+}
+
+/// zlib inflate (RFC 1950/1951), stored and fixed/dynamic Huffman blocks.
+///
+/// A PNG's image data is one zlib stream. This is the whole decoder: a 32 KiB
+/// sliding window, LZ77 back-references, and the two Huffman table encodings.
+/// It returns `None` on any malformed input rather than guessing.
+fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 6 {
+        return None;
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if cmf & 0x0f != 8 || !((cmf as u16) << 8 | flg as u16).is_multiple_of(31) {
+        return None;
+    }
+    let mut bits = BitReader::new(&data[2..]);
+    let mut out = Vec::new();
+    loop {
+        let last = bits.read(1)?;
+        let kind = bits.read(2)?;
+        match kind {
+            0 => {
+                bits.align();
+                let len = bits.read(16)? as usize;
+                let nlen = bits.read(16)?;
+                if len as u16 != !(nlen as u16) {
+                    return None;
+                }
+                for _ in 0..len {
+                    out.push(bits.read(8)? as u8);
+                }
+            }
+            1 | 2 => {
+                let (lit, dist) = if kind == 1 {
+                    (fixed_lit(), fixed_dist())
+                } else {
+                    let (hlit, hdist) = (bits.read(5)? as usize + 257, bits.read(5)? as usize + 1);
+                    let hclen = bits.read(4)? as usize + 4;
+                    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                    let mut code_lengths = [0u8; 19];
+                    for &slot in order.iter().take(hclen) {
+                        code_lengths[slot] = bits.read(3)? as u8;
+                    }
+                    let cl = Huffman::new(&code_lengths)?;
+                    let mut lengths = Vec::with_capacity(hlit + hdist);
+                    while lengths.len() < hlit + hdist {
+                        match cl.symbol(&mut bits)? {
+                            n @ 0..=15 => lengths.push(n as u8),
+                            16 => {
+                                let prev = *lengths.last()?;
+                                let repeat = 3 + bits.read(2)?;
+                                for _ in 0..repeat {
+                                    lengths.push(prev);
+                                }
+                            }
+                            17 => {
+                                let repeat = 3 + bits.read(3)?;
+                                lengths.extend(std::iter::repeat_n(0, repeat as usize));
+                            }
+                            18 => {
+                                let repeat = 11 + bits.read(7)?;
+                                lengths.extend(std::iter::repeat_n(0, repeat as usize));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    lengths.truncate(hlit + hdist);
+                    let lit = Huffman::new(&lengths[..hlit])?;
+                    let dist = Huffman::new(&lengths[hlit..])?;
+                    (lit, dist)
+                };
+                let length_base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+                let length_extra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+                let dist_base = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+                let dist_extra = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+                loop {
+                    match lit.symbol(&mut bits)? {
+                        n @ 0..=255 => out.push(n as u8),
+                        256 => break,
+                        n @ 257..=285 => {
+                            let i = n as usize - 257;
+                            let len = length_base[i] as usize + bits.read(length_extra[i] as u32)? as usize;
+                            let d = dist.symbol(&mut bits)? as usize;
+                            if d >= dist_base.len() {
+                                return None;
+                            }
+                            let back = dist_base[d] as usize + bits.read(dist_extra[d] as u32)? as usize;
+                            if back > out.len() {
+                                return None;
+                            }
+                            for _ in 0..len {
+                                let byte = out[out.len() - back];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    at: usize,
+    bit: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0, bit: 0 }
+    }
+
+    /// Read `count` bits, first bit read into the least significant place:
+    /// DEFLATE packs its fields little-end first.
+    fn read(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *self.data.get(self.at)?;
+            value |= (((byte >> self.bit) & 1) as u32) << i;
+            self.bit += 1;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.at += 1;
+            }
+        }
+        Some(value)
+    }
+
+    fn align(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.at += 1;
+        }
+    }
+}
+
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            counts[l as usize] += 1;
+        }
+        counts[0] = 0;
+        let mut offsets = [0u16; 16];
+        for i in 1..16 {
+            offsets[i] = offsets[i - 1] + counts[i - 1];
+        }
+        let mut symbols = vec![0u16; lengths.len()];
+        for (symbol, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbols[offsets[l as usize] as usize] = symbol as u16;
+                offsets[l as usize] += 1;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    fn symbol(&self, bits: &mut BitReader) -> Option<u16> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= bits.read(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return self.symbols.get((index + (code - first)) as usize).copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+fn fixed_lit() -> Huffman {
+    let mut lengths = [0u8; 288];
+    for (i, l) in lengths.iter_mut().enumerate() {
+        *l = match i {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    Huffman::new(&lengths).expect("fixed literal table")
+}
+
+fn fixed_dist() -> Huffman {
+    let lengths = [5u8; 30];
+    Huffman::new(&lengths).expect("fixed distance table")
+}
+
 fn main() -> eframe::Result<()> {
     let launch = parse_launch();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([launch.size.0, launch.size.1])
             .with_min_inner_size([1100.0, 700.0])
-            .with_title("ZeroNet"),
+            .with_title("ZeroNet")
+            .with_icon(app_icon()),
         ..Default::default()
     };
     let startup = launch.clone();
@@ -1835,6 +2143,27 @@ mod tests {
         assert_eq!(display_name("Ohio-Backup"), "Ohio-Backup");
         assert!(has_arabic("\u{0644}\u{06AF}\u{0631}\u{0627}\u{0645}"));
         assert!(!has_arabic("Ohio-Backup"));
+    }
+
+    #[test]
+    fn the_window_icon_decodes_to_the_shipped_png() {
+        // The embedded icon is packaging/icons/zeronet.png, 512x512 RGBA.
+        // A few pixels are pinned so a broken inflate or filter chain fails
+        // here instead of quietly drawing a garbled window icon.
+        let (rgba, width, height) = decode_png(ICON_PNG).expect("the icon decodes");
+        assert_eq!((width, height), (512, 512));
+        assert_eq!(rgba.len(), 512 * 512 * 4);
+        let at = |x: usize, y: usize| {
+            let i = (y * 512 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert_eq!(at(0, 0), [0, 0, 0, 255]);
+        assert_eq!(at(256, 256), [9, 6, 2, 255]);
+        assert_eq!(at(100, 300), [62, 31, 0, 255]);
+        assert_eq!(at(400, 100), [17, 8, 0, 255]);
+        assert_eq!(at(255, 60), [186, 120, 9, 255]);
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (512, 512));
     }
 
     #[test]
