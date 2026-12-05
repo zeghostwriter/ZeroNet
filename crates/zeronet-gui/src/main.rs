@@ -49,12 +49,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [(Tab, &'static str, &'static str); 5] = [
-        (Tab::Dashboard, "01", "Dashboard"),
-        (Tab::Profiles, "02", "Profiles"),
-        (Tab::Ledger, "03", "Ledger"),
-        (Tab::Diagnostics, "04", "Diagnostics"),
-        (Tab::Settings, "05", "Settings"),
+    pub const ALL: [(Tab, &'static str); 5] = [
+        (Tab::Dashboard, "Dashboard"),
+        (Tab::Profiles, "Profiles"),
+        (Tab::Ledger, "Ledger"),
+        (Tab::Diagnostics, "Diagnostics"),
+        (Tab::Settings, "Settings"),
     ];
 }
 
@@ -73,6 +73,10 @@ pub struct Anim {
     pub ripple: f32,
     pub ripple_on: bool,
     pub spin: f32,
+    /// The rail's selection, as an index that glides between rows.
+    pub rail_marker: Smooth,
+    pub rail_hover: [Smooth; 5],
+    pub rail_select: [Smooth; 5],
 }
 
 impl Anim {
@@ -86,6 +90,9 @@ impl Anim {
             ripple: 2.0,
             ripple_on: false,
             spin: 0.0,
+            rail_marker: Smooth::new(0.0, 0.18),
+            rail_hover: [Smooth::new(0.0, 0.10); 5],
+            rail_select: [Smooth::new(0.0, 0.16); 5],
         }
     }
 }
@@ -949,7 +956,7 @@ impl eframe::App for Gui {
         if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.egui_wants_keyboard_input() {
             self.toggle();
         }
-        for (index, (tab, _, _)) in Tab::ALL.iter().enumerate() {
+        for (index, (tab, _)) in Tab::ALL.iter().enumerate() {
             let key = match index {
                 0 => Key::Num1,
                 1 => Key::Num2,
@@ -1216,109 +1223,387 @@ impl Gui {
         let tokens = self.tokens;
         let phase = self.machine.phase();
         let tint = self.anim.tint.get();
+        let clock = self.clock;
+        let dt = self.dt;
+        let reduced = self.reduced;
+        let current = self.tab;
+        let listener = self.machine.listener().map(str::to_string);
+        let since = self.connected_since;
+        let selected_index = Tab::ALL
+            .iter()
+            .position(|(tab, _)| *tab == current)
+            .unwrap_or(0);
+
+        // The marker is a position on the rail, not a per-row flag: stepping
+        // it toward the chosen index lets the highlight glide between rows.
+        if reduced {
+            self.anim.rail_marker.snap(selected_index as f32);
+        } else {
+            self.anim.rail_marker.step(selected_index as f32, dt);
+        }
+        let marker = self.anim.rail_marker.get();
         let mut chosen = None;
 
         egui::Panel::left("rail")
-            .exact_size(132.0)
+            .exact_size(168.0)
             .resizable(false)
             .frame(egui::Frame::new().fill(tokens.bg))
             .show(root, |ui| {
                 let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(131.0, ui.available_height()), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(167.0, ui.available_height()), Sense::hover());
                 let painter = ui.painter().clone();
+
+                // The rail's edge. While the machine runs, a bright segment
+                // travels down it: the same signal the stage draws on the globe.
                 painter.line_segment(
                     [rect.right_top(), rect.right_bottom()],
                     Stroke::new(1.0, tokens.hairline),
                 );
+                if phase.is_live() && !reduced {
+                    let span = 54.0;
+                    let travel = (clock * 80.0) % (rect.height() + span) - span;
+                    for step in 0..14 {
+                        let t = step as f32 / 13.0;
+                        let y = travel + t * span;
+                        if y <= rect.top() || y >= rect.bottom() {
+                            continue;
+                        }
+                        let fade = (1.0 - (t - 0.5).abs() * 2.0).max(0.0);
+                        painter.line_segment(
+                            [
+                                Pos2::new(rect.right() - 0.5, y),
+                                Pos2::new(rect.right() - 0.5, y + span / 13.0),
+                            ],
+                            Stroke::new(1.5, alpha(tint, fade * 0.45)),
+                        );
+                    }
+                }
 
-                for (index, (tab, number, label)) in Tab::ALL.iter().enumerate() {
+                let row_h = 56.0;
+                let gap = 6.0;
+                let left = rect.left() + 12.0;
+                let width = rect.width() - 24.0;
+                let top = rect.top() + 18.0;
+
+                // The pill that carries the selection, drawn once at an
+                // interpolated position so it reads as one object moving.
+                let pill = Rect::from_min_size(
+                    Pos2::new(left, top + marker * (row_h + gap)),
+                    Vec2::new(width, row_h),
+                );
+                painter.rect_filled(pill, CornerRadius::same(3), alpha(tokens.surface, 0.92));
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, alpha(tokens.accent, 0.30)),
+                    StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(pill.left(), pill.top() + 13.0),
+                        Vec2::new(2.0, pill.height() - 26.0),
+                    ),
+                    CornerRadius::same(1),
+                    tokens.accent,
+                );
+
+                for (index, (tab, label)) in Tab::ALL.iter().enumerate() {
                     let row = Rect::from_min_size(
-                        Pos2::new(rect.left(), rect.top() + 14.0 + index as f32 * 54.0),
-                        Vec2::new(rect.width(), 50.0),
+                        Pos2::new(left, top + index as f32 * (row_h + gap)),
+                        Vec2::new(width, row_h),
                     );
                     let hit = ui.interact(row, egui::Id::unique(("rail", index)), Sense::click());
                     if hit.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    let selected = self.tab == *tab;
-                    if selected {
-                        ui.painter().rect_filled(
-                            row.shrink2(Vec2::new(10.0, 3.0)),
-                            CornerRadius::same(2),
-                            tokens.surface,
-                        );
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                Pos2::new(row.left() + 3.0, row.top() + 8.0),
-                                Vec2::new(2.0, row.height() - 16.0),
-                            ),
-                            CornerRadius::same(1),
-                            tokens.accent,
+
+                    let selected = current == *tab;
+                    let hover = self.anim.rail_hover[index].step(
+                        if hit.hovered() { 1.0 } else { 0.0 },
+                        if reduced { 1.0 } else { dt },
+                    );
+                    let select = self.anim.rail_select[index].step(
+                        if selected { 1.0 } else { 0.0 },
+                        if reduced { 1.0 } else { dt },
+                    );
+
+                    let icon = Pos2::new(row.left() + 25.0 + hover * 1.5, row.center().y);
+                    if select > 0.01 {
+                        painter.circle_stroke(
+                            icon,
+                            9.0 + 9.0 * select,
+                            Stroke::new(1.0, alpha(tokens.accent, 0.20 * (1.0 - select))),
                         );
                     }
-                    ui.painter().text(
-                        Pos2::new(row.left() + 20.0, row.center().y - 9.0),
-                        Align2::LEFT_CENTER,
-                        *number,
-                        theme::mono(14.0),
-                        if selected {
-                            tokens.accent
-                        } else if hit.hovered() {
-                            mix(tokens.muted, tokens.text, 0.5)
-                        } else {
-                            alpha(tokens.muted, 0.75)
-                        },
-                    );
-                    ui.painter().text(
-                        Pos2::new(row.left() + 20.0, row.center().y + 9.0),
+                    let ink = mix(tokens.muted, tokens.accent_bright, select.max(hover * 0.35));
+                    Self::nav_glyph(&painter, *tab, icon, ink, 1.2);
+
+                    painter.text(
+                        Pos2::new(row.left() + 45.0 + hover * 2.0, row.center().y - 7.0),
                         Align2::LEFT_CENTER,
                         label.to_uppercase(),
-                        theme::mono(9.0),
-                        if selected { tokens.text } else { tokens.muted },
+                        theme::mono(10.5),
+                        mix(tokens.muted, tokens.text, select.max(hover * 0.5)),
                     );
+                    painter.text(
+                        Pos2::new(row.left() + 45.0 + hover * 2.0, row.center().y + 8.0),
+                        Align2::LEFT_CENTER,
+                        Self::nav_note(*tab),
+                        theme::mono(8.0),
+                        alpha(tokens.muted, 0.55 + 0.40 * select.max(hover)),
+                    );
+
                     if hit.clicked() {
                         chosen = Some(*tab);
                     }
                 }
 
-                // The state spine: the machine's word, at the foot of the rail.
-                let foot = Pos2::new(rect.left() + 18.0, rect.bottom() - 74.0);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(foot.x, foot.y - 12.0),
-                        Pos2::new(rect.right() - 18.0, foot.y - 12.0),
-                    ],
+                // A quiet spine joins the navigation to the state readout, with
+                // one dot travelling down it: the rail is a circuit, not a list.
+                let card_top = rect.bottom() - 140.0;
+                let spine_start = top + 4.0 * (row_h + gap) + row_h + 10.0;
+                let spine_end = card_top - 14.0;
+                if spine_end > spine_start {
+                    let x = left + 25.0;
+                    let mut y = spine_start;
+                    while y < spine_end {
+                        let segment = (spine_end - y).min(3.0);
+                        painter.line_segment(
+                            [Pos2::new(x, y), Pos2::new(x, y + segment)],
+                            Stroke::new(1.0, alpha(tokens.hairline, 0.9)),
+                        );
+                        y += 7.0;
+                    }
+                    let travel = if reduced {
+                        0.0
+                    } else {
+                        ((clock * 0.16) % 1.0) * (spine_end - spine_start)
+                    };
+                    for trail in (0..5).rev() {
+                        let fade = 1.0 - trail as f32 / 5.0;
+                        painter.circle_filled(
+                            Pos2::new(x, spine_start + travel - trail as f32 * 3.0),
+                            1.4 * fade,
+                            alpha(tint, 0.30 * fade),
+                        );
+                    }
+                    painter.circle_filled(Pos2::new(x, spine_start + travel), 1.8, tint);
+                }
+
+                // The state spine: a live readout, not a label. The wave is a
+                // breath in the machine's colour; it never claims a rate.
+                let card = Rect::from_min_size(
+                    Pos2::new(rect.left() + 12.0, card_top),
+                    Vec2::new(rect.width() - 24.0, 128.0),
+                );
+                painter.rect_filled(card, CornerRadius::same(3), alpha(tokens.surface, 0.7));
+                painter.rect_stroke(
+                    card,
+                    CornerRadius::same(3),
                     Stroke::new(1.0, tokens.hairline),
+                    StrokeKind::Inside,
                 );
-                ui.painter().text(
-                    foot,
-                    Align2::LEFT_TOP,
-                    "STATE",
-                    theme::label(),
-                    alpha(tokens.muted, 0.8),
+
+                let dot = Pos2::new(card.left() + 14.0, card.top() + 16.0);
+                let pulse = if phase.is_live() && !reduced {
+                    (clock * 2.6).sin().max(0.0)
+                } else {
+                    0.0
+                };
+                painter.circle_filled(dot, 3.0 + pulse * 1.2, tint);
+                painter.circle_stroke(
+                    dot,
+                    5.0 + pulse * 3.0,
+                    Stroke::new(1.0, alpha(tint, 0.20 * (1.0 - pulse))),
                 );
-                ui.painter().text(
-                    Pos2::new(foot.x, foot.y + 16.0),
-                    Align2::LEFT_TOP,
-                    format!("{} {}", phase.glyph(), phase.label()),
-                    theme::mono(11.0),
+                painter.text(
+                    Pos2::new(card.left() + 24.0, card.top() + 16.0),
+                    Align2::LEFT_CENTER,
+                    phase.label().to_uppercase(),
+                    theme::mono(9.5),
                     tint,
                 );
-                ui.painter().text(
-                    Pos2::new(foot.x, foot.y + 34.0),
+                painter.text(
+                    Pos2::new(card.left() + 10.0, card.top() + 33.0),
                     Align2::LEFT_TOP,
-                    self.connected_since
+                    listener.as_deref().unwrap_or("no listener"),
+                    theme::mono(8.5),
+                    alpha(tokens.muted, 0.9),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(card.left() + 10.0, card.top() + 46.0),
+                        Pos2::new(card.right() - 10.0, card.top() + 46.0),
+                    ],
+                    Stroke::new(1.0, alpha(tokens.hairline, 0.9)),
+                );
+
+                let wave = Rect::from_min_max(
+                    Pos2::new(card.left() + 10.0, card.top() + 52.0),
+                    Pos2::new(card.right() - 10.0, card.top() + 100.0),
+                );
+                let mid = wave.center().y;
+                painter.line_segment(
+                    [Pos2::new(wave.left(), mid), Pos2::new(wave.right(), mid)],
+                    Stroke::new(1.0, alpha(tokens.hairline, 0.8)),
+                );
+                let amp = match phase {
+                    Phase::Carrying => 9.0,
+                    Phase::Listening | Phase::Arming | Phase::Parsing => 6.0,
+                    Phase::Draining => 4.0,
+                    Phase::Failed => 2.0,
+                    _ => 2.5,
+                } * if reduced { 0.0 } else { 1.0 };
+                let steps = 48;
+                let mut front = Vec::with_capacity(steps + 1);
+                let mut back = Vec::with_capacity(steps + 1);
+                for step in 0..=steps {
+                    let t = step as f32 / steps as f32;
+                    let x = wave.left() + t * wave.width();
+                    let env = (t * std::f32::consts::PI).sin();
+                    let y = mid
+                        + ((clock * 2.1 + t * 10.0).sin() * 0.7
+                            + (clock * 3.7 - t * 17.0).sin() * 0.3)
+                            * amp
+                            * env;
+                    let y2 = mid + (clock * 1.4 - t * 7.0).sin() * amp * 0.45 * env;
+                    front.push(Pos2::new(x, y));
+                    back.push(Pos2::new(x, y2));
+                }
+                painter.add(egui::Shape::line(
+                    back,
+                    Stroke::new(1.0, alpha(tint, 0.20)),
+                ));
+                painter.add(egui::Shape::line(
+                    front,
+                    Stroke::new(1.2, alpha(tint, 0.8)),
+                ));
+
+                painter.text(
+                    Pos2::new(card.left() + 10.0, card.bottom() - 10.0),
+                    Align2::LEFT_BOTTOM,
+                    since
                         .map(|since| format!("up {}", format_elapsed(since)))
                         .unwrap_or_else(|| "not connected".into()),
-                    theme::mono(9.0),
+                    theme::mono(8.5),
                     alpha(tokens.muted, 0.85),
                 );
+                if phase.is_live() {
+                    painter.text(
+                        Pos2::new(card.right() - 10.0, card.bottom() - 10.0),
+                        Align2::RIGHT_BOTTOM,
+                        "LIVE",
+                        theme::mono(8.0),
+                        alpha(tint, 0.8),
+                    );
+                }
             });
 
         if let Some(tab) = chosen {
             self.tab = tab;
         }
     }
+
+fn nav_note(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Dashboard => "the stage",
+        Tab::Profiles => "stored routes",
+        Tab::Ledger => "claims & proof",
+        Tab::Diagnostics => "the bundle",
+        Tab::Settings => "ports & theme",
+    }
+}
+
+/// One line-art glyph per tab, drawn from primitives rather than shipped as an
+/// icon font or a texture: the rail stays crisp at any scale and carries no
+/// asset. `center` is the glyph's middle, `weight` the main stroke width.
+fn nav_glyph(painter: &egui::Painter, tab: Tab, center: Pos2, color: Color32, weight: f32) {
+    let stroke = Stroke::new(weight, color);
+    let thin = Stroke::new(1.0, color);
+    match tab {
+        // A globe: the horizon, the equator, one meridian, and a satellite.
+        Tab::Dashboard => {
+            painter.circle_stroke(center, 6.2, stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - 6.2, center.y),
+                    Pos2::new(center.x + 6.2, center.y),
+                ],
+                thin,
+            );
+            let mut meridian = Vec::with_capacity(19);
+            for step in 0..=18 {
+                let angle = step as f32 / 18.0 * std::f32::consts::TAU;
+                meridian.push(Pos2::new(
+                    center.x + angle.sin() * 2.7,
+                    center.y - angle.cos() * 6.2,
+                ));
+            }
+            painter.add(egui::Shape::line(meridian, thin));
+            painter.circle_filled(Pos2::new(center.x + 4.6, center.y - 4.0), 1.3, color);
+        }
+        // Two stored cards, the front one holding two rows.
+        Tab::Profiles => {
+            painter.rect_stroke(
+                Rect::from_center_size(center + Vec2::new(-1.6, -1.6), Vec2::new(10.0, 12.0)),
+                CornerRadius::same(2),
+                thin,
+                StrokeKind::Inside,
+            );
+            let front =
+                Rect::from_center_size(center + Vec2::new(1.6, 1.6), Vec2::new(10.0, 12.0));
+            painter.rect_filled(front, CornerRadius::same(2), alpha(color, 0.14));
+            painter.rect_stroke(front, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            for row in 0..2 {
+                let y = front.top() + 4.0 + row as f32 * 3.2;
+                painter.line_segment(
+                    [Pos2::new(front.left() + 2.5, y), Pos2::new(front.right() - 2.5, y)],
+                    thin,
+                );
+            }
+        }
+        // Three ledger rows, each a dot and a line of unequal length.
+        Tab::Ledger => {
+            for (row, len) in [6.0f32, 4.5, 5.5].iter().enumerate() {
+                let y = center.y - 4.0 + row as f32 * 4.0;
+                painter.circle_filled(Pos2::new(center.x - 5.5, y), 1.0, color);
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - 2.5, y),
+                        Pos2::new(center.x + 2.5 + len, y),
+                    ],
+                    thin,
+                );
+            }
+        }
+        // A pulse trace: the shape of a measurement, not a heartbeat icon.
+        Tab::Diagnostics => {
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(center.x - 7.0, center.y),
+                    Pos2::new(center.x - 4.0, center.y),
+                    Pos2::new(center.x - 2.0, center.y - 4.5),
+                    Pos2::new(center.x + 0.5, center.y + 5.0),
+                    Pos2::new(center.x + 3.0, center.y - 2.5),
+                    Pos2::new(center.x + 5.0, center.y),
+                    Pos2::new(center.x + 7.0, center.y),
+                ],
+                stroke,
+            ));
+        }
+        // Three sliders with their knobs at different stops.
+        Tab::Settings => {
+            for (row, knob) in [-4.0f32, 2.0, -1.0].iter().enumerate() {
+                let y = center.y - 4.0 + row as f32 * 4.0;
+                painter.line_segment(
+                    [Pos2::new(center.x - 6.0, y), Pos2::new(center.x + 6.0, y)],
+                    thin,
+                );
+                painter.circle_filled(Pos2::new(center.x + knob, y), 1.6, color);
+            }
+        }
+    }
+}
 
     fn recorder(&mut self, root: &mut egui::Ui) {
         let tokens = self.tokens;

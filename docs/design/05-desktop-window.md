@@ -45,6 +45,16 @@ process — version, arch, uptime, frames drawn, profiles stored, transitions
 recorded, samples taken. It exists because an app that refuses to lie should be
 able to show its own instruments. Click anywhere or press `Esc` to return.
 
+## The rail
+
+The left rail is navigation, not a numbered index: each section is an icon drawn
+from primitives, its name, and a one-line note. The selection is a single pill
+that glides between rows, and a dotted spine carries one slow dot from the
+navigation down to the state card. The card at the foot is the machine's live
+readout: the phase dot, the listener, a breathing waveform in the phase colour,
+and the uptime. The waveform is a breath, not a rate; nothing in the rail shows
+a number it did not observe.
+
 ## Keys
 
 | key | action |
