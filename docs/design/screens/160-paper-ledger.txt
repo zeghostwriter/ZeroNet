@@ -1,0 +1,44 @@
+ ⚡  ZERONET CORE         │  DISCONNECTED   Node: None                                                     ╭───────────╮╭───────────╮╭───────────╮╭─────────────╮
+                         │                                                                                │ TUN ARMED ││PROXY KEEP ││  NO PRIV  ││ ✉ FEEDBACK  │
+─────────────────────────┘────────────────────────────────────────────────────────────────────────────────╰───────────╯╰───────────╯╰───────────╯╰─────────────╯
+                         │╭ LEDGER · claimed vs measured ──────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  01 Dashboard           ││ 1 of 9 rows measured, 7 not checked, 1 unavailable. evidence as of just now                                                        │
+  02 Subscriptions       ││ Measured means observed in this session. Unrun checks stay unrun until you start them.                                             │
+  03 IP Scanner          ││                                                                                                                                    │
+  04 My server           ││ Local listener  no profile selected  not checked (Bind listener)                                                                   │
+  05 Activity            ││   proves: A local program can reach the tunnel on this port. does not prove: Does not prove the server answered or that traffic le…│
+  06 Settings            ││ Tunnel          no profile selected  proxy mode: no TUN interface requested                                                        │
+ ▌07 Ledger              ││   proves: Which capture path the profile asked the system to build. does not prove: Does not prove the remote endpoint accepted th…│
+  08 Diagnostics         ││ Bytes carried   The engine counts every byte it carries.  not checked (Connect)                                                    │
+                         ││   proves: How much this process moved through its own listener. does not prove: Counts the engine's view. Other programs on the ma…│
+                         ││ Exit country    the profile names no country  not checked (Run exit check)                                                         │
+                         ││   proves: Only an exit check can say where a request appears to come from. does not prove: Even a passing check says where one req…│
+                         ││ First byte      no latency is promised by the profile  not checked (Send a test request)                                           │
+                         ││   proves: How long one real request took to start answering. does not prove: One request is not a median. The traffic strip's p50 …│
+                         ││ TLS handshake    as declared  unavailable: the engine does not report handshake timing                                             │
+                         ││   proves: A time here would say how long the TLS setup took. does not prove: Unavailable is not zero. Nothing is inferred from its…│
+                         ││ DNS resolver    no profile selected  not checked (Read system resolver)                                                            │
+                         ││   proves: Which resolver the system would consult without the tunnel. does not prove: Does not prove which resolver the engine act…│
+                         ││ Clock skew      the system clock is correct  not checked (Run diagnostics)                                                         │
+                         ││   proves: Whether this machine's clock is close to a reference clock. does not prove: Clock skew breaks TLS validity checks; it sa…│
+                         ││ Exit IP         not claimed by the profile  not checked (Run exit check)                                                           │
+                         ││   proves: One request, sent on request, saw this address at the far end. does not prove: An exit IP is not a location. The globe d…│
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+                         ││                                                                                                                                    │
+  STATE                  ││                                                                                                                                    │
+  ○ idle                 ││                                                                                                                                    │
+  no listener bound      ││                                                                                                                                    │
+                         │╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+       ↵  Connect           F  Find server          ^V  Paste           ^R  Update subs           F1  Help               ^Q  Quit       SOCKS 10808  HTTP 10809 

@@ -64,6 +64,12 @@ pub enum Command {
     GoScanner,
     GoSettings,
     GoActivity,
+    /// The servers the person set up themselves.
+    GoServers,
+    /// Claimed versus measured.
+    GoLedger,
+    /// Self-test and repair.
+    GoDiagnostics,
     MoveUp,
     MoveDown,
     PageUp,
@@ -120,6 +126,16 @@ pub enum Command {
     Help,
     Feedback,
     CycleTheme,
+    /// The command palette. Ctrl+K, as in every editor this app sits beside.
+    OpenPalette,
+    /// Run the exit check and write the result into the ledger.
+    RunExitCheck,
+    /// Run the local self-test.
+    RunDiagnostics,
+    /// Copy the addresses the local listener actually bound.
+    CopyListener,
+    /// Write a redacted diagnostic bundle beside the database.
+    ExportBundle,
     Quit,
     Cancel,
     Confirm,
@@ -139,6 +155,9 @@ impl Command {
             Command::GoScanner => "Go to IP Scanner",
             Command::GoSettings => "Go to Settings",
             Command::GoActivity => "Go to Activity",
+            Command::GoServers => "Go to My server",
+            Command::GoLedger => "Go to Ledger",
+            Command::GoDiagnostics => "Go to Diagnostics",
             Command::MoveUp => "Move up",
             Command::MoveDown => "Move down",
             Command::PageUp => "Page up",
@@ -174,6 +193,11 @@ impl Command {
             Command::Help => "Help",
             Command::Feedback => "Send feedback",
             Command::CycleTheme => "Next theme",
+            Command::OpenPalette => "Command palette",
+            Command::RunExitCheck => "Run exit check",
+            Command::RunDiagnostics => "Run diagnostics",
+            Command::CopyListener => "Copy listener addresses",
+            Command::ExportBundle => "Export diagnostic bundle",
             Command::Quit => "Quit",
             Command::Cancel => "Cancel",
             Command::Confirm => "Confirm",
@@ -289,7 +313,8 @@ pub fn resolve(key: KeyEvent, context: InputContext) -> Option<Command> {
         KeyCode::Char('e') | KeyCode::Char('E') if ctrl => Some(Command::ExportAll),
         KeyCode::Char('g') | KeyCode::Char('G') if ctrl => Some(Command::ShowQrCode),
         // Not Ctrl+I: that byte is Tab.
-        KeyCode::Char('k') | KeyCode::Char('K') if ctrl => Some(Command::ScanQrImage),
+        KeyCode::Char('k') | KeyCode::Char('K') if ctrl && shift => Some(Command::ScanQrImage),
+        KeyCode::Char('k') | KeyCode::Char('K') if ctrl => Some(Command::OpenPalette),
         KeyCode::Delete => Some(Command::Delete),
         KeyCode::F(2) => Some(Command::Rename),
         KeyCode::Char('x') | KeyCode::Char('X') if !ctrl => Some(Command::ToggleExcluded),
@@ -397,7 +422,8 @@ pub fn help_sections() -> Vec<(&'static str, Vec<Binding>)> {
                 b("Ctrl+V", Command::Paste),
                 b("Ctrl+X", Command::Cut),
                 b("Ctrl+G", Command::ShowQrCode),
-                b("Ctrl+K", Command::ScanQrImage),
+                b("Ctrl+K", Command::OpenPalette),
+                b("Ctrl+Shift+K", Command::ScanQrImage),
                 b("Ctrl+E", Command::ExportAll),
             ],
         ),
@@ -416,8 +442,11 @@ pub fn help_sections() -> Vec<(&'static str, Vec<Binding>)> {
                 b("1", Command::GoDashboard),
                 b("2", Command::GoProfiles),
                 b("3", Command::GoScanner),
-                b("4", Command::GoSettings),
+                b("4", Command::GoServers),
                 b("5", Command::GoActivity),
+                b("6", Command::GoSettings),
+                b("7", Command::GoLedger),
+                b("8", Command::GoDiagnostics),
                 b("↑ ↓ / k j", Command::MoveUp),
                 b("Home / End", Command::MoveToTop),
                 b("Ctrl+F or /", Command::Find),
@@ -583,6 +612,10 @@ mod tests {
         );
         assert_eq!(
             resolve(ctrl('k'), InputContext::Browsing),
+            Some(Command::OpenPalette)
+        );
+        assert_eq!(
+            resolve(ctrl_shift('k'), InputContext::Browsing),
             Some(Command::ScanQrImage)
         );
         assert_ne!(
@@ -609,14 +642,15 @@ mod tests {
     fn every_help_binding_resolves_to_the_command_it_advertises() {
         // A help entry that names a key the router does not honour is worse
         // than no entry at all.
-        let checks: [(KeyEvent, Command); 9] = [
+        let checks: [(KeyEvent, Command); 10] = [
             (ctrl('a'), Command::SelectAll),
             (ctrl('c'), Command::Copy),
             (ctrl('v'), Command::Paste),
             (ctrl('x'), Command::Cut),
             (ctrl('n'), Command::NewProfile),
             (ctrl('g'), Command::ShowQrCode),
-            (ctrl('k'), Command::ScanQrImage),
+            (ctrl('k'), Command::OpenPalette),
+            (ctrl_shift('k'), Command::ScanQrImage),
             (ctrl('l'), Command::TestLatency),
             (ctrl('e'), Command::ExportAll),
         ];

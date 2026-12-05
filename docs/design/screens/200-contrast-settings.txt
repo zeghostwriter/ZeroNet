@@ -1,0 +1,44 @@
+ ⚡  ZERONET CORE         │  DISCONNECTED   Node: None                                                                                             ╭───────────╮╭───────────╮╭───────────╮╭─────────────╮
+                         │                                                                                                                        │ TUN ARMED ││PROXY KEEP ││  NO PRIV  ││ ✉ FEEDBACK  │
+─────────────────────────┘────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╰───────────╯╰───────────╯╰───────────╯╰─────────────╯
+                         │╭ ⚙ SETTINGS · scroll for more ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  01 Dashboard           ││CONNECTION                                                                                                                                                                 █│
+  02 Subscriptions       ││                                                                                                                                                                           █│
+  03 IP Scanner          ││ TUN Interface               ENABLED             click to toggle                                                                                                           █│
+  04 My server           ││                                                                                                                                                                           █│
+  05 Activity            ││ System Proxy                DO NOT CHANGE       keeps your settings                                                                                                       █│
+ ▌06 Settings            ││                                                                                                                                                                           █│
+  07 Ledger              ││ SOCKS5 Port                 10808               click to edit                                                                                                             █│
+  08 Diagnostics         ││                                                                                                                                                                           █│
+                         ││ HTTP Proxy Port             10809               click to edit                                                                                                             █│
+                         ││                                                                                                                                                                           █│
+                         ││ Allow LAN Connections       127.0.0.1 only      click to toggle                                                                                                           █│
+                         ││                                                                                                                                                                           █│
+                         ││ UDP over SOCKS              ENABLED             click to toggle                                                                                                           █│
+                         ││                                                                                                                                                                           █│
+                         ││NETWORK                                                                                                                                                                    █│
+                         ││                                                                                                                                                                           █│
+                         ││ Remote DNS                  AUTO                click to cycle                                                                                                            █│
+                         ││                                                                                                                                                                           █│
+                         ││ IPv6 Routing                ENABLED             click to toggle                                                                                                           █│
+                         ││                                                                                                                                                                           █│
+                         ││ Sniffing                    TLS/HTTP/QUIC       click to toggle                                                                                                           █│
+                         ││                                                                                                                                                                           ║│
+                         ││ Sniff Route-Only            REWRITE DEST        click to toggle                                                                                                           ║│
+                         ││                                                                                                                                                                           ║│
+                         ││ Domain Strategy             IPIFNONMATCH        click to cycle                                                                                                            ║│
+                         ││                                                                                                                                                                           ║│
+                         ││ Routing Profile             NONE                your own direct / proxy / block rules                                                                                     ║│
+                         ││                                                                                                                                                                           ║│
+                         ││ uTLS Fingerprint            CHROME              ClientHello shape                                                                                                         ║│
+                         ││                                                                                                                                                                           ║│
+                         ││ Engine Log Level            WARNING             click to cycle                                                                                                            ║│
+                         ││                                                                                                                                                                           ║│
+                         ││SUBSCRIPTIONS                                                                                                                                                              ║│
+                         ││                                                                                                                                                                           ║│
+                         ││ Sub Auto-Update             24 hrs              click to edit                                                                                                             ║│
+  STATE                  ││                                                                                                                                                                           ║│
+  ○ idle                 ││ Auto-Reconnect              ENABLED             click to toggle                                                                                                           ║│
+  no listener bound      ││                                                                                                                                                                           ║│
+                         │╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+          ↵  Connect                 F  Find server                  ^V  Paste                 ^R  Update subs                  F1  Help                     ^Q  Quit           SOCKS 10808  HTTP 10809 

@@ -53,7 +53,11 @@ pub fn proves_traffic(prev_download: u64, next_download: u64, upload_bps: u64) -
 
 /// No input for this long means the user left; the next keystroke is a
 /// return, not a continuation.
-pub const AWAY_GAP: Duration = Duration::from_secs(3);
+/// How long without a keystroke counts as having been away. Three seconds
+/// treated a person reading the screen as a suspend/resume, so one lost probe
+/// tore the tunnel down; a minute is the shortest pause that is really a
+/// return to an idle machine rather than normal use.
+pub const AWAY_GAP: Duration = Duration::from_secs(60);
 
 /// Consecutive failed probes before a recovery is attempted on a cadence
 /// probe. One failure is a lost packet.
@@ -131,6 +135,23 @@ impl TunnelWatch {
     /// A probe has been started.
     pub fn mark_probed(&mut self, now: Instant) {
         self.last_probe = Some(now);
+    }
+
+    /// Forget this connection's history: a newly selected profile starts with
+    /// no failures, no cooldowns and no recovery budget spent. Without this a
+    /// switch inherited the previous tunnel's `last_probe`, so the new (dead)
+    /// server went unprobed for up to a minute, and an exhausted budget
+    /// suppressed recovery for the rest of the session.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Make the next watchdog tick eligible to probe, without counting that as
+    /// a probe that already happened. Used after the post-connect check fails,
+    /// so the confirmation probe runs on the next tick instead of a minute
+    /// later.
+    pub fn probe_now(&mut self) {
+        self.last_probe = None;
     }
 
     /// The probe passed.
@@ -313,6 +334,26 @@ mod tests {
             !watch.recovery_allowed(now),
             "the limit stops the watchdog acting on its own"
         );
+    }
+
+    #[test]
+    fn a_new_connection_starts_with_a_clean_watchdog() {
+        let mut watch = TunnelWatch::new();
+        let now = at(0);
+        watch.note_recovery(now);
+        watch.note_failure(false);
+        watch.mark_probed(now);
+        watch.cool_down(7, now);
+        assert!(watch.exhausted() || watch.recoveries > 0);
+
+        watch.reset();
+        assert!(
+            watch.probe_due(now, false),
+            "the new tunnel must be eligible for its first probe"
+        );
+        assert_eq!(watch.note_failure(false), Outcome::Failed);
+        assert!(!watch.exhausted());
+        assert!(watch.recovery_allowed(now));
     }
 
     #[test]

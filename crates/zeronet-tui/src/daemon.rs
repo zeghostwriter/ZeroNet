@@ -3468,4 +3468,12 @@ mod tests {
         assert_eq!(opts.http_port, 10809);
         assert!(!opts.tun_mode);
     }
+
+    #[test]
+    fn the_default_listeners_are_loopback_only() {
+        let opts = EngineOptions::default();
+        assert!(!opts.allow_lan, "LAN sharing must be opt-in");
+        assert_eq!(opts.listen_address(), "127.0.0.1");
+        assert_eq!(opts.lan_credential, None);
+    }
 }

@@ -1,0 +1,44 @@
+ ⚡  ZERONET CORE         │  DISCONNECTED   Node: None             ╭───────────╮╭───────────╮╭───────────╮╭─────────────╮
+                         │                                        │ TUN ARMED ││PROXY KEEP ││  NO PRIV  ││ ✉ FEEDBACK  │
+─────────────────────────┘────────────────────────────────────────╰───────────╯╰───────────╯╰───────────╯╰─────────────╯
+                         │╭ ⌂ My servers ──────────────────────────────────────────────────────────────────── none yet ╮
+  01 Dashboard           ││                                                                                            │
+  02 Subscriptions       ││   ╭ Welcome ───────────────────────────────────────────────────────────────────────────╮   │
+  03 IP Scanner          ││   │                                                                                    │   │
+ ▌04 My server           ││   │ Run your own server in a minute                                                    │   │
+  05 Activity            ││   │                                                                                    │   │
+  06 Settings            ││   │ Rent a small server (a VPS), then press  a  and type its address and password.     │   │
+  07 Ledger              ││   │ Zray installs and starts everything for you, then shows the configs to use.        │   │
+  08 Diagnostics         ││   │                                                                                    │   │
+                         ││   │     +  Add a server     or press  a                                                │   │
+                         ││   │                                                                                    │   │
+                         ││   │ ── What you get ────────────────────────────────────────────────────────────────── │   │
+                         ││   │   ⚡   Quick set-up  no commands to type: Zray logs in and does it all              │   │
+                         ││   │   ◉  Live counts   how many devices are connected, updating while you watch        │   │
+                         ││   │   ◆  Your keys     the password is used once and never kept                        │   │
+                         ││   │                                                                                    │   │
+                         ││   │ Only counts are shown: no addresses or anything that points at a person is ever    │   │
+                         ││   │ shown or stored.                                                                   │   │
+                         ││   ╰────────────────────────────────────────────────────────────────────────────────────╯   │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+  STATE                  ││                                                                                            │
+  ○ idle                 │╰────────────────────────────────────────────────────────────────────────────────────────────╯
+  no listener bound      │                                                                                              
+                         │ a  add a server                                                                              
+    ↵  Connect    F  Find server    ^V  Paste    ^R  Update sub     F1  Help        ^Q  Quit    SOCKS 10808  HTTP 10809 

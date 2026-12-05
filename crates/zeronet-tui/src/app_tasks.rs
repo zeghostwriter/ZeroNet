@@ -106,6 +106,15 @@ pub(crate) enum BgEvent {
         node: String,
         result: Result<std::time::Duration, String>,
     },
+    /// A loopback connection to the local listener was attempted.
+    ListenerProbe {
+        address: String,
+        reachable: bool,
+    },
+    /// A self test finished.
+    Diagnostics(Box<zeronet_tui::diagnostics::Report>),
+    /// A user-requested exit check finished.
+    ExitCheck(Result<zeronet_tui::ping::ExitProbe, String>),
     /// The process was asked to terminate (SIGTERM, SIGHUP, SIGINT…).
     Terminate(&'static str),
     /// Time for the check a release build makes at start.
@@ -398,6 +407,123 @@ impl App<'_> {
     /// have changed.
     pub(crate) async fn on_background(&mut self, event: BgEvent) -> bool {
         match event {
+            BgEvent::ListenerProbe { address, reachable } => {
+                self.listener_probe_in_flight = false;
+                let now = Instant::now();
+                if reachable {
+                    self.listener_failures = 0;
+                    if self.machine.should_probe_listener() {
+                        self.machine.apply(
+                            zeronet_tui::machine::Event::ListenerBound { address },
+                            now,
+                        );
+                    }
+                } else {
+                    self.listener_failures = self.listener_failures.saturating_add(1);
+                    let phase = self.machine.phase();
+                    if phase == zeronet_tui::machine::Phase::Arming
+                        && self.machine.elapsed(now) > Duration::from_secs(10)
+                    {
+                        let waited = self.machine.elapsed(now);
+                        self.machine.apply(
+                            zeronet_tui::machine::Event::ListenerTimeout { address, waited },
+                            now,
+                        );
+                    } else if matches!(
+                        phase,
+                        zeronet_tui::machine::Phase::Listening | zeronet_tui::machine::Phase::Carrying
+                    ) && self.listener_failures >= 2
+                    {
+                        // Two probes in a row is a listener that went away,
+                        // not a machine that was busy for 300 ms.
+                        self.machine.apply(
+                            zeronet_tui::machine::Event::ListenerLost { address },
+                            now,
+                        );
+                    }
+                }
+                self.rebuild_ledger(now);
+                self.dirty = true;
+                true
+            }
+            BgEvent::Diagnostics(report) => {
+                self.previous_diagnostics = self.diagnostics.take();
+                self.observed_clock_skew_ms = report
+                    .get(zeronet_tui::diagnostics::CheckId::Clock)
+                    .and_then(|check| {
+                        if check.status == zeronet_tui::diagnostics::Status::Pass
+                            || check.status == zeronet_tui::diagnostics::Status::Warn
+                            || check.status == zeronet_tui::diagnostics::Status::Fail
+                        {
+                            check
+                                .detail
+                                .split_whitespace()
+                                .next()
+                                .and_then(|value| value.parse::<f64>().ok())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(check) = report.get(zeronet_tui::diagnostics::CheckId::Dns) {
+                    if check.status == zeronet_tui::diagnostics::Status::Pass {
+                        self.observed_resolver = Some(check.detail.clone());
+                    }
+                }
+                let summary = report.headline();
+                self.diagnostics = Some(*report);
+                self.rebuild_ledger(Instant::now());
+                self.toasts.info(format!("Diagnostics: {summary}."));
+                self.dirty = true;
+                true
+            }
+            BgEvent::ExitCheck(result) => {
+                let now = Instant::now();
+                match &result {
+                    Ok(probe) => {
+                        self.observed_exit_ip = Some(probe.ip.clone());
+                        self.observed_first_byte_ms =
+                            Some(probe.first_byte.as_secs_f64() * 1000.0);
+                        self.toasts.success(format!(
+                            "Exit check: {} in {}",
+                            probe.ip,
+                            zeronet_tui::tokens::Metric::millis(
+                                probe.first_byte.as_secs_f64() * 1000.0
+                            )
+                        ));
+                    }
+                    Err(reason) => {
+                        self.observed_exit_ip = None;
+                        self.toasts
+                            .warning(format!("Exit check failed: {reason}"));
+                    }
+                }
+                self.ledger.record(
+                    zeronet_tui::evidence::RowId::ExitIp,
+                    match &result {
+                        Ok(probe) => zeronet_tui::evidence::Measurement::Measured {
+                            value: probe.ip.clone(),
+                            at: now,
+                            method: "user-requested exit check".into(),
+                        },
+                        Err(reason) => zeronet_tui::evidence::Measurement::Failed {
+                            reason: reason.clone(),
+                            at: now,
+                        },
+                    },
+                );
+                if let Ok(probe) = &result {
+                    self.ledger.record(
+                        zeronet_tui::evidence::RowId::Egress,
+                        zeronet_tui::evidence::Measurement::Measured {
+                            value: format!("one request exited as {}", probe.ip),
+                            at: now,
+                            method: "user-requested exit check".into(),
+                        },
+                    );
+                }
+                self.dirty = true;
+                true
+            }
             BgEvent::Health {
                 revision,
                 node,
@@ -414,17 +540,37 @@ impl App<'_> {
                     .dialled()
                     .filter(|id| self.config_by_id(*id).is_some_and(|c| c.is_found()));
                 match &result {
-                    Ok(delay) => self.toasts.success(format!(
-                        "{node} is carrying traffic · {} ms",
-                        delay.as_millis()
-                    )),
+                    Ok(delay) => {
+                        self.bg.health.note_ok();
+                        self.toasts.success(format!(
+                            "{node} is carrying traffic · {} ms",
+                            delay.as_millis()
+                        ));
+                    }
                     Err(reason) if found.is_some() => self.toasts.warning(format!(
                         "{node} connected but carries no traffic ({reason})."
                     )),
                     Err(reason) => self.toasts.warning(format!(
                         "Connected to {node}, but no traffic gets through it ({reason}). \
-                         Apps using the proxy will not load. Try another profile, or press F to find one."
+                         Apps using the proxy will not load. Trying another profile…"
                     )),
+                }
+                if result.is_ok() {
+                    // The first post-connect check counts as this tunnel's
+                    // probe, so the watchdog does not repeat it immediately.
+                    self.bg.health.mark_probed(Instant::now());
+                }
+                if let Err(reason) = &result {
+                    // The post-connect check is the first probe. For a profile
+                    // the user imported or subscribed to, nothing else would
+                    // act on it until the 60 s watchdog tick, so feed it in and
+                    // confirm on the next tick. A found server already has its
+                    // own replacement path in `on_found_health`.
+                    self.bg.health.probe_now();
+                    let outcome = self.bg.health.note_failure(false);
+                    if found.is_none() && outcome == Outcome::Recover {
+                        self.recover_connection(reason).await;
+                    }
                 }
                 // A found server: its result is shared, and a dead one is
                 // replaced by the next that worked.
@@ -811,7 +957,9 @@ impl App<'_> {
         {
             return; // a probe is already in the air
         }
-        let resumed = std::mem::take(&mut self.bg.resumed);
+        // Peek, do not take: consuming the flag before the quiet/probe-due
+        // checks threw away a real resume on a busy or already-probed tick.
+        let resumed = self.bg.resumed;
         let quiet = self
             .bg
             .last_traffic
@@ -822,6 +970,7 @@ impl App<'_> {
         if !self.bg.health.probe_due(now, resumed) {
             return;
         }
+        self.bg.resumed = false;
         self.bg.health.mark_probed(now);
         self.bg.health_deadline = Some(now + PROBE_DEADLINE);
         let events = self.bg.tx.clone();
@@ -975,6 +1124,9 @@ impl App<'_> {
 
     /// Check, off the frame loop, that the live connection carries traffic.
     pub(crate) fn begin_health_check(&mut self) {
+        // Do not let the watchdog start a second probe while this one is in
+        // the air; its result is fed into the same state below.
+        self.bg.health_deadline = Some(Instant::now() + PROBE_DEADLINE);
         let events = self.bg.tx.clone();
         let revision = self.stats.revision;
         let node = self.stats.active_node_name.clone();
@@ -1002,6 +1154,23 @@ impl App<'_> {
             return Ok(());
         };
         let (raw, remark) = (cfg.raw_content.clone(), cfg.remark.clone());
+        let now = Instant::now();
+        match zeronet_tui::daemon::validate_profile(&raw, &options) {
+            Ok(()) => {
+                self.machine.apply(
+                    zeronet_tui::machine::Event::ParseSucceeded {
+                        protocol: profile_protocol(&raw),
+                    },
+                    now,
+                );
+            }
+            Err(reason) => {
+                self.machine.apply(
+                    zeronet_tui::machine::Event::ParseFailed { reason },
+                    now,
+                );
+            }
+        }
         let verb = if matches!(action, EngineAction::Connect(_)) {
             self.daemon.connect(raw, remark.clone(), options).await?;
             "Connecting to"
@@ -1011,6 +1180,10 @@ impl App<'_> {
                 .await?;
             "Switching to"
         };
+        self.machine.apply(
+            zeronet_tui::machine::Event::EngineStarting,
+            Instant::now(),
+        );
         self.toasts.info(format!("{verb} {remark}…"));
         Ok(())
     }

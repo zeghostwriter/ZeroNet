@@ -530,6 +530,31 @@ struct App<'a> {
     finder: app_finder::FinderState,
     /// An installed update to start in place of this process on exit.
     relaunch: Option<std::path::PathBuf>,
+
+    /// The visible connection machine. Every phase on screen comes from here.
+    machine: zeronet_tui::machine::Machine,
+    /// Sampled traffic for the strip, live or frozen.
+    traffic: zeronet_tui::traffic::TrafficStrip,
+    /// Claimed versus measured, rebuilt when a fact changes.
+    ledger: zeronet_tui::evidence::Ledger,
+    /// The last self test, and the one before it for the diff.
+    diagnostics: Option<zeronet_tui::diagnostics::Report>,
+    previous_diagnostics: Option<zeronet_tui::diagnostics::Report>,
+    /// The command palette, when open.
+    palette: Option<zeronet_tui::palette::Palette>,
+    /// Earliest moment the listener may be probed again.
+    next_listener_probe: Instant,
+    /// A loopback probe is in the air.
+    listener_probe_in_flight: bool,
+    /// Consecutive failed probes. One is noise; two is a listener that left.
+    listener_failures: u8,
+    /// Earliest moment the traffic strip takes another sample.
+    next_traffic_sample: Instant,
+    /// Measured facts the ledger reuses between runs.
+    observed_resolver: Option<String>,
+    observed_clock_skew_ms: Option<f64>,
+    observed_exit_ip: Option<String>,
+    observed_first_byte_ms: Option<f64>,
 }
 
 /// Upload and download rates, one sample a second, newest last.
@@ -807,7 +832,245 @@ impl<'a> App<'a> {
             updater: app_update::Updater::default(),
             finder: app_finder::FinderState::new(),
             relaunch: None,
+            machine: zeronet_tui::machine::Machine::new(Instant::now()),
+            traffic: zeronet_tui::traffic::TrafficStrip::new(240),
+            ledger: zeronet_tui::evidence::Ledger::build(
+                &zeronet_tui::evidence::Claim::default(),
+                &zeronet_tui::evidence::Observed::default(),
+                Instant::now(),
+            ),
+            diagnostics: None,
+            previous_diagnostics: None,
+            palette: None,
+            next_listener_probe: Instant::now(),
+            listener_probe_in_flight: false,
+            listener_failures: 0,
+            next_traffic_sample: Instant::now(),
+            observed_resolver: None,
+            observed_clock_skew_ms: None,
+            observed_exit_ip: None,
+            observed_first_byte_ms: None,
         })
+    }
+
+    /// The profile the ledger describes: the one selected, or the active one.
+    fn ledger_profile(&self) -> Option<&ConfigRecord> {
+        self.connection
+            .selected()
+            .and_then(|id| self.config_by_id(id))
+            .or_else(|| self.configs.iter().find(|config| config.is_active))
+            .or_else(|| self.configs.first())
+    }
+
+    /// Rebuild the ledger from the profile's claims and this session's facts.
+    ///
+    /// User-run checks are copied forward with the timestamp they were taken
+    /// at. Rebuilding must never turn a measurement back into "not checked"
+    /// because a status tick happened.
+    fn rebuild_ledger(&mut self, now: Instant) {
+        let (protocol, transport, security) = self
+            .ledger_profile()
+            .map(|profile| {
+                let (transport, security) = profile_transport(&profile.raw_content);
+                (profile.protocol.clone(), transport, security)
+            })
+            .unwrap_or_default();
+        let claim = zeronet_tui::evidence::Claim {
+            protocol,
+            listener_socks: format!("127.0.0.1:{}", self.settings.socks_port),
+            listener_http: format!("127.0.0.1:{}", self.settings.http_port),
+            transport,
+            security,
+            server_country: None,
+            tun: self.settings.tun_enabled,
+            mtu: self.settings.tun_mtu,
+        };
+        let observed = zeronet_tui::evidence::Observed {
+            listener: self.machine.listener().map(str::to_owned),
+            bytes_up: self.stats.upload_bytes,
+            bytes_down: self.stats.download_bytes,
+            active_connections: self.stats.active_connections,
+            tun_active: self.stats.tun_active,
+            first_byte_ms: self.observed_first_byte_ms,
+            resolver: self.observed_resolver.clone(),
+            clock_skew_ms: self.observed_clock_skew_ms,
+            exit_ip: self.observed_exit_ip.clone(),
+        };
+        let mut ledger = zeronet_tui::evidence::Ledger::build(&claim, &observed, now);
+        for id in [
+            zeronet_tui::evidence::RowId::Egress,
+            zeronet_tui::evidence::RowId::ExitIp,
+            zeronet_tui::evidence::RowId::FirstByte,
+            zeronet_tui::evidence::RowId::Resolver,
+            zeronet_tui::evidence::RowId::Clock,
+        ] {
+            if let Some(row) = self.ledger.row(id) {
+                if row.measured.is_measured()
+                    || matches!(
+                        row.measured,
+                        zeronet_tui::evidence::Measurement::Failed { .. }
+                    )
+                {
+                    ledger.record(id, row.measured.clone());
+                }
+            }
+        }
+        self.ledger = ledger;
+    }
+
+    /// Probe the listener with a real loopback connection, never a guess.
+    fn begin_listener_probe(&mut self, now: Instant) {
+        if self.listener_probe_in_flight || now < self.next_listener_probe {
+            return;
+        }
+        self.listener_probe_in_flight = true;
+        self.next_listener_probe = now + Duration::from_secs(1);
+        let port = self.settings.socks_port;
+        let address = format!("127.0.0.1:{port}");
+        let events = self.bg.tx.clone();
+        tokio::spawn(async move {
+            let reachable = tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .map(|result| result.is_ok())
+            .unwrap_or(false);
+            let _ = events.send(app_tasks::BgEvent::ListenerProbe {
+                address,
+                reachable,
+            });
+        });
+    }
+
+    /// Run the self test off the frame loop. The DNS lookup and the clock
+    /// reference both leave the machine, so they run only here, when asked.
+    fn begin_diagnostics(&mut self) {
+        let socks_port = self.settings.socks_port;
+        let http_port = self.settings.http_port;
+        let mtu = self.settings.tun_mtu;
+        let raw = self
+            .ledger_profile()
+            .map(|profile| profile.raw_content.clone())
+            .unwrap_or_default();
+        let options = self.engine_options();
+        let events = self.bg.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let parse = |raw: &str| {
+                zeronet_tui::daemon::validate_profile(raw, &options)
+                    .map(|_| profile_protocol(raw))
+            };
+            let resolver = system_resolver();
+            let resolve = |name: &str| -> Result<String, String> {
+                use std::net::ToSocketAddrs;
+                let addresses: Vec<_> = (name, 443)
+                    .to_socket_addrs()
+                    .map_err(|error| format!("lookup failed: {error}"))?
+                    .collect();
+                if addresses.is_empty() {
+                    return Err("the resolver returned no addresses".into());
+                }
+                Ok(format!(
+                    "{} resolved {name} to {} address{}",
+                    resolver,
+                    addresses.len(),
+                    if addresses.len() == 1 { "" } else { "es" }
+                ))
+            };
+            let dns: Option<&dyn Fn(&str) -> Result<String, String>> =
+                if raw.is_empty() { None } else { Some(&resolve) };
+            let (clock_skew_ms, clock_error) = match ntp_skew_ms() {
+                Ok(skew) => (Some(skew), None),
+                Err(error) => (None, Some(error)),
+            };
+            let inputs = zeronet_tui::diagnostics::Inputs {
+                socks_port,
+                http_port,
+                mtu,
+                // Without a profile, the parse check is the honest unrun one.
+                profile: if raw.is_empty() { None } else { Some(raw.as_str()) },
+                parse: &parse,
+                dns,
+                dns_name: "cloudflare.com",
+                clock_skew_ms,
+                clock_error,
+            };
+            let report = zeronet_tui::diagnostics::Report::run(&inputs, Instant::now());
+            let _ = events.send(app_tasks::BgEvent::Diagnostics(Box::new(report)));
+        });
+    }
+
+    /// One request through the tunnel, on request, to learn the exit address.
+    fn begin_exit_check(&mut self) {
+        let port = self.settings.socks_port;
+        let events = self.bg.tx.clone();
+        tokio::spawn(async move {
+            let result = zeronet_tui::ping::exit_ip(port).await;
+            let _ = events.send(app_tasks::BgEvent::ExitCheck(result));
+        });
+    }
+
+    fn copy_listener(&mut self) {
+        let text = format!(
+            "socks5h://127.0.0.1:{}  http://127.0.0.1:{}",
+            self.settings.socks_port, self.settings.http_port
+        );
+        match self.clipboard.copy(&text) {
+            Ok(_) => self
+                .toasts
+                .success(format!("Copied the listener addresses: {text}")),
+            Err(error) => self.toasts.error(format!("Couldn't copy: {error}")),
+        }
+    }
+
+    /// Write a redacted bundle beside the database. Local file only: there is
+    /// no upload path in this program.
+    fn export_bundle(&mut self) {
+        let Some(report) = self.diagnostics.as_ref() else {
+            self.toasts
+                .warning("Run diagnostics first; there is nothing to export yet.");
+            return;
+        };
+        let changes = self
+            .previous_diagnostics
+            .as_ref()
+            .map(|previous| report.diff(previous))
+            .unwrap_or_default();
+        let raw = self
+            .ledger_profile()
+            .map(|profile| profile.raw_content.clone());
+        let bundle = zeronet_tui::diagnostics::Bundle::build(
+            report,
+            zeronet_tui::diagnostics::BundleSettings {
+                socks_port: self.settings.socks_port,
+                http_port: self.settings.http_port,
+                tun_enabled: self.settings.tun_enabled,
+                mtu: self.settings.tun_mtu,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                platform: std::env::consts::OS.to_string(),
+            },
+            raw.as_deref(),
+            &changes,
+            iso8601(std::time::SystemTime::now()),
+        );
+        let name = format!(
+            "zeronet-diagnostics-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+        let path = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(name);
+        match std::fs::write(&path, bundle.to_json()) {
+            Ok(()) => self
+                .toasts
+                .success(format!("Wrote {}", path.display())),
+            Err(error) => self
+                .toasts
+                .error(format!("Couldn't write {}: {error}", path.display())),
+        }
     }
 
     /// Where the local proxy is listening, for the system-proxy backends.
@@ -1231,6 +1494,9 @@ impl<'a> App<'a> {
             self.apply_system_proxy(mode).await;
             self.dirty = true;
         }
+        if self.machine.should_probe_listener() {
+            self.begin_listener_probe(Instant::now());
+        }
         self.poll_scanner();
     }
 
@@ -1451,6 +1717,12 @@ impl<'a> App<'a> {
             effects: &mut self.effects,
             settings: &self.settings,
             stats: &self.stats,
+            machine: &self.machine,
+            traffic: &self.traffic,
+            ledger: &self.ledger,
+            diagnostics: self.diagnostics.as_ref(),
+            palette: self.palette.as_ref(),
+            now: Instant::now(),
             active_tab: self.active_tab,
             servers: &self.servers,
             configs: &self.configs,
@@ -1501,6 +1773,44 @@ impl<'a> App<'a> {
     fn on_status_change(&mut self, next: DaemonStats) {
         let previous_status = self.stats.status;
         let new_revision = next.revision > self.reported_revision;
+        let now = Instant::now();
+        // Fold the daemon's coarse status into the visible machine, then feed
+        // it the sampled rates. The listener phase is not inferred here: it
+        // comes from an actual loopback probe in `begin_listener_probe`.
+        match next.status {
+            ConnectionStatus::Error => {
+                if let Some(reason) = next.error_msg.clone() {
+                    self.machine
+                        .apply(zeronet_tui::machine::Event::EngineFailed { reason }, now);
+                }
+            }
+            ConnectionStatus::Disconnected if self.machine.phase().is_live() => {
+                self.traffic.freeze("engine stopped", now);
+                self.machine
+                    .apply(zeronet_tui::machine::Event::EngineStopped, now);
+            }
+            ConnectionStatus::Connecting => {
+                self.machine
+                    .apply(zeronet_tui::machine::Event::EngineStarting, now);
+            }
+            _ => {}
+        }
+        self.machine.apply(
+            zeronet_tui::machine::Event::TrafficObserved {
+                up_bps: next.upload_speed_bps,
+                down_bps: next.download_speed_bps,
+            },
+            now,
+        );
+        if now >= self.next_traffic_sample {
+            self.traffic.push(zeronet_tui::traffic::Sample {
+                at: now,
+                up_bps: next.upload_speed_bps,
+                down_bps: next.download_speed_bps,
+            });
+            self.next_traffic_sample = now + zeronet_tui::tokens::TRAFFIC_SAMPLE;
+        }
+        self.rebuild_ledger(now);
         // Bytes moved: the watchdog does not need to probe a tunnel that is
         // visibly carrying traffic, and the occasional background search
         // waits for a quiet moment. Only bytes that came back count (or a real
@@ -1552,6 +1862,10 @@ impl<'a> App<'a> {
                     "Connected to {}. Checking it carries traffic…",
                     self.stats.active_node_name
                 ));
+                // A new connection inherits nothing from the old one: the
+                // watchdog's probe clock, failure count and recovery budget
+                // all belong to the tunnel that was just replaced.
+                self.bg.health.reset();
                 self.begin_health_check();
                 // The configured mode is applied on connect, not on launch:
                 // pointing the desktop at a proxy that is not yet listening
@@ -1781,6 +2095,35 @@ impl<'a> App<'a> {
     }
 
     async fn on_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        // The palette owns every key while it is open, including Esc and
+        // Enter. Nothing behind it can act by accident.
+        if let Some(palette) = self.palette.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.palette = None;
+                }
+                KeyCode::Enter => {
+                    let command = palette.selected_entry().map(|entry| entry.command);
+                    self.palette = None;
+                    if let Some(command) = command {
+                        self.run_command(command).await?;
+                    }
+                }
+                KeyCode::Up => palette.move_selection(-1),
+                KeyCode::Down => palette.move_selection(1),
+                KeyCode::Backspace => palette.backspace(),
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    palette.push_char(c)
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return Ok(());
+        }
+
         // The inline rename field owns the keyboard while editing a name.
         if self.inline_rename.is_some() {
             return self.on_inline_rename_key(key).await;
@@ -2401,6 +2744,10 @@ impl<'a> App<'a> {
                 if self.config_by_id(id).is_none() {
                     return Ok(());
                 }
+                self.machine.apply(
+                    zeronet_tui::machine::Event::ConnectRequested,
+                    Instant::now(),
+                );
                 self.mark_active(id);
                 let mut options = self.engine_options();
 
@@ -2422,6 +2769,10 @@ impl<'a> App<'a> {
                 self.dial(action, options).await?;
             }
             EngineAction::Disconnect => {
+                self.machine.apply(
+                    zeronet_tui::machine::Event::DisconnectRequested,
+                    Instant::now(),
+                );
                 // A connect still being prepared must not complete after this.
                 self.cancel_pending_connect();
                 self.pending_elevation = None;
@@ -2638,6 +2989,32 @@ impl<'a> App<'a> {
             Command::GoScanner => self.active_tab = ActiveTab::IpScanner,
             Command::GoSettings => self.active_tab = ActiveTab::Settings,
             Command::GoActivity => self.active_tab = ActiveTab::Activity,
+            Command::GoServers => self.active_tab = ActiveTab::Servers,
+            Command::GoLedger => self.active_tab = ActiveTab::Ledger,
+            Command::GoDiagnostics => self.active_tab = ActiveTab::Diagnostics,
+            Command::OpenPalette => {
+                self.palette = Some(zeronet_tui::palette::Palette::new());
+                self.dirty = true;
+            }
+            Command::RunExitCheck => {
+                if matches!(
+                    self.machine.phase(),
+                    zeronet_tui::machine::Phase::Listening
+                        | zeronet_tui::machine::Phase::Carrying
+                ) {
+                    self.begin_exit_check();
+                    self.toasts.info("Running one exit check through the tunnel.");
+                } else {
+                    self.toasts
+                        .warning("Connect first: an exit check needs a bound listener.");
+                }
+            }
+            Command::RunDiagnostics => {
+                self.begin_diagnostics();
+                self.toasts.info("Running the local checks and one DNS lookup.");
+            }
+            Command::CopyListener => self.copy_listener(),
+            Command::ExportBundle => self.export_bundle(),
 
             Command::MoveUp => self.move_selection(-1),
             Command::MoveDown => self.move_selection(1),
@@ -4502,6 +4879,8 @@ impl App<'_> {
             ComponentId::NavScanner => self.active_tab = ActiveTab::IpScanner,
             ComponentId::NavServers => self.active_tab = ActiveTab::Servers,
             ComponentId::NavSettings => self.active_tab = ActiveTab::Settings,
+            ComponentId::NavLedger => self.active_tab = ActiveTab::Ledger,
+            ComponentId::NavDiagnostics => self.active_tab = ActiveTab::Diagnostics,
             ComponentId::NavActivity | ComponentId::FooterUsage => {
                 self.active_tab = ActiveTab::Activity;
             }
@@ -5579,6 +5958,119 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// The protocol named by a runnable config, for the ledger's claim.
+fn profile_protocol(raw: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("outbounds")
+                .and_then(|outbounds| outbounds.get(0))
+                .and_then(|outbound| outbound.get("protocol"))
+                .and_then(|protocol| protocol.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Transport and security as declared, for the ledger's claimed column.
+fn profile_transport(raw: &str) -> (String, String) {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let stream = parsed
+        .as_ref()
+        .and_then(|value| value.get("outbounds"))
+        .and_then(|outbounds| outbounds.get(0))
+        .and_then(|outbound| outbound.get("streamSettings"));
+    let field = |name: &str, fallback: &str| {
+        stream
+            .and_then(|settings| settings.get(name))
+            .and_then(|value| value.as_str())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    (field("network", "tcp"), field("security", "none"))
+}
+
+/// The resolver the system would use, as named in resolv.conf.
+fn system_resolver() -> String {
+    let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") else {
+        return "the system resolver".into();
+    };
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver "))
+        .map(|address| address.split_whitespace().next().unwrap_or(address))
+        .take(2)
+        .collect();
+    if names.is_empty() {
+        "the system resolver".into()
+    } else {
+        names.join(" and ")
+    }
+}
+
+/// Ask one NTP server for the time, and return the difference in milliseconds.
+///
+/// User-initiated with the other diagnostics. 800 ms is the whole budget: a
+/// reference that takes longer is not useful for deciding whether a clock is
+/// close enough for TLS.
+fn ntp_skew_ms() -> Result<f64, String> {
+    use std::net::UdpSocket;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let socket = UdpSocket::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .map_err(|error| error.to_string())?;
+    socket
+        .connect(("pool.ntp.org", 123))
+        .map_err(|error| format!("no route to the reference: {error}"))?;
+    let mut request = [0u8; 48];
+    request[0] = 0x1B; // leap 0, version 3, mode 3 (client)
+    socket.send(&request).map_err(|error| error.to_string())?;
+    let mut reply = [0u8; 48];
+    let read = socket
+        .recv(&mut reply)
+        .map_err(|error| format!("no reply: {error}"))?;
+    if read < 48 {
+        return Err(format!("the reference answered {read} bytes, not 48"));
+    }
+    let seconds = u32::from_be_bytes([reply[40], reply[41], reply[42], reply[43]]) as f64;
+    let fraction =
+        u32::from_be_bytes([reply[44], reply[45], reply[46], reply[47]]) as f64 / 4_294_967_296.0;
+    let reference = seconds + fraction - 2_208_988_800.0;
+    let local = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs_f64();
+    Ok((reference - local) * 1000.0)
+}
+
+/// RFC 3339 in UTC, from a `SystemTime`. No timezone database is involved:
+/// a diagnostic timestamp is read by a person and by another machine, so UTC
+/// and a `Z` are the honest choice.
+fn iso8601(time: std::time::SystemTime) -> String {
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let of_day = seconds.rem_euclid(86_400);
+    let (hour, minute, second) = (of_day / 3600, (of_day % 3600) / 60, of_day % 60);
+    // Howard Hinnant's civil_from_days, shift 719468.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 fn next_tab(tab: ActiveTab) -> ActiveTab {
     match tab {
         ActiveTab::Dashboard => ActiveTab::Subscriptions,
@@ -5586,18 +6078,22 @@ fn next_tab(tab: ActiveTab) -> ActiveTab {
         ActiveTab::IpScanner => ActiveTab::Servers,
         ActiveTab::Servers => ActiveTab::Activity,
         ActiveTab::Activity => ActiveTab::Settings,
-        ActiveTab::Settings => ActiveTab::Dashboard,
+        ActiveTab::Settings => ActiveTab::Ledger,
+        ActiveTab::Ledger => ActiveTab::Diagnostics,
+        ActiveTab::Diagnostics => ActiveTab::Dashboard,
     }
 }
 
 fn prev_tab(tab: ActiveTab) -> ActiveTab {
     match tab {
-        ActiveTab::Dashboard => ActiveTab::Settings,
+        ActiveTab::Dashboard => ActiveTab::Diagnostics,
         ActiveTab::Subscriptions => ActiveTab::Dashboard,
         ActiveTab::IpScanner => ActiveTab::Subscriptions,
         ActiveTab::Servers => ActiveTab::IpScanner,
         ActiveTab::Activity => ActiveTab::Servers,
         ActiveTab::Settings => ActiveTab::Activity,
+        ActiveTab::Ledger => ActiveTab::Settings,
+        ActiveTab::Diagnostics => ActiveTab::Ledger,
     }
 }
 
@@ -6022,7 +6518,7 @@ mod tests {
         // Every page is visited exactly once per lap, in sidebar order.
         let mut tab = ActiveTab::Dashboard;
         let mut seen = vec![tab];
-        for _ in 0..5 {
+        for _ in 0..7 {
             tab = next_tab(tab);
             seen.push(tab);
         }
@@ -6035,6 +6531,8 @@ mod tests {
                 ActiveTab::Servers,
                 ActiveTab::Activity,
                 ActiveTab::Settings,
+                ActiveTab::Ledger,
+                ActiveTab::Diagnostics,
             ]
         );
         assert_eq!(next_tab(tab), ActiveTab::Dashboard);

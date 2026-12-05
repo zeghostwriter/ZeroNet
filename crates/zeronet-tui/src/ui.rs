@@ -17,7 +17,10 @@ use crate::caps::TerminalCaps;
 use crate::connect_orb::{self, OrbState};
 use crate::daemon::{ConnectionStatus, DaemonStats};
 use crate::db::{AppSettings, ConfigRecord, SubscriptionRecord};
+use crate::diagnostics::{Report, Status};
 use crate::effects::VisualEffects;
+use crate::evidence::Measurement;
+use crate::machine::Machine;
 use crate::interaction::{ComponentId, InteractionEngine};
 use crate::modal::ModalState;
 use crate::ping::latency_bar;
@@ -42,9 +45,15 @@ pub enum ActiveTab {
     Servers,
     Settings,
     Activity,
+    Ledger,
+    Diagnostics,
 }
 
-const SIDEBAR_WIDTH: u16 = 24;
+pub const SIDEBAR_WIDTH: u16 = 26;
+/// The two-row phase and reason bar above the dashboard metrics.
+const STATE_BAR_HEIGHT: u16 = 2;
+/// The traffic strip's panel, border included.
+const TRAFFIC_HEIGHT: u16 = 4;
 /// Smallest terminal the full layout is drawn on: the sidebar plus a
 /// workspace wide enough for the node table, and the header, orb and list.
 pub const MIN_WIDTH: u16 = 64;
@@ -64,6 +73,19 @@ pub struct UiRenderer<'a> {
     pub effects: &'a mut VisualEffects,
     pub settings: &'a AppSettings,
     pub stats: &'a DaemonStats,
+    /// The visible connection machine: phase, reason, log.
+    pub machine: &'a Machine,
+    /// Sampled traffic, live or frozen.
+    pub traffic: &'a crate::traffic::TrafficStrip,
+    /// Claimed versus measured.
+    pub ledger: &'a crate::evidence::Ledger,
+    /// The last self-test, if one has run.
+    pub diagnostics: Option<&'a Report>,
+    /// The command palette, when open.
+    pub palette: Option<&'a crate::palette::Palette>,
+    /// The moment this frame is drawn. Injected so ages and reveal timers
+    /// have one clock and snapshots can pin it.
+    pub now: std::time::Instant,
     pub active_tab: ActiveTab,
     /// The "My server" page: servers the person set up, and the screen open.
     pub servers: &'a crate::servers::ServersState,
@@ -203,6 +225,14 @@ impl<'a> UiRenderer<'a> {
         // visible while it happens.
         self.render_drag_band(frame, size);
         self.render_toasts(frame, size);
+
+        // The palette is a modal layer of its own: the screen behind it is
+        // visible but not clickable, exactly like a dialog.
+        if self.palette.is_some() {
+            self.dim_background(frame, size);
+            self.interaction.begin_modal_layer();
+            self.render_palette(frame, size);
+        }
 
         // The context menu is always topmost, and its own layer, so a click
         // anywhere else dismisses it rather than acting on what is beneath.
@@ -702,32 +732,34 @@ impl<'a> UiRenderer<'a> {
             ActiveTab::Servers => self.render_servers(frame, body_chunks[1]),
             ActiveTab::Settings => self.render_settings(frame, body_chunks[1]),
             ActiveTab::Activity => self.render_activity(frame, body_chunks[1]),
+            ActiveTab::Ledger => self.render_ledger(frame, body_chunks[1]),
+            ActiveTab::Diagnostics => self.render_diagnostics(frame, body_chunks[1]),
         }
     }
 
     fn render_sidebar(&mut self, frame: &mut Frame, area: Rect) {
+        // Numbered, one row each. A number is a stable handle for a screen:
+        // it can be spoken ("press seven"), written in a report, and matched
+        // against the keymap's own digits.
         let items = [
-            (
-                ActiveTab::Dashboard,
-                ComponentId::NavDashboard,
-                " ❖ Dashboard",
-            ),
+            (ActiveTab::Dashboard, ComponentId::NavDashboard, "01", "Dashboard"),
             (
                 ActiveTab::Subscriptions,
                 ComponentId::NavSubscriptions,
-                // Not the ☵ trigram: Unicode 16 made U+2630..U+2637 wide, so
-                // current terminals draw it two columns while ratatui's width
-                // table counts one, and every redraw of the row lands shifted.
-                " ≡ Subscriptions",
+                "02",
+                "Subscriptions",
             ),
+            (ActiveTab::IpScanner, ComponentId::NavScanner, "03", "IP Scanner"),
+            (ActiveTab::Servers, ComponentId::NavServers, "04", "My server"),
+            (ActiveTab::Activity, ComponentId::NavActivity, "05", "Activity"),
+            (ActiveTab::Settings, ComponentId::NavSettings, "06", "Settings"),
+            (ActiveTab::Ledger, ComponentId::NavLedger, "07", "Ledger"),
             (
-                ActiveTab::IpScanner,
-                ComponentId::NavScanner,
-                " ⌖ IP Scanner",
+                ActiveTab::Diagnostics,
+                ComponentId::NavDiagnostics,
+                "08",
+                "Diagnostics",
             ),
-            (ActiveTab::Servers, ComponentId::NavServers, " ⌂ My server"),
-            (ActiveTab::Activity, ComponentId::NavActivity, " ∿ Activity"),
-            (ActiveTab::Settings, ComponentId::NavSettings, " ⚙ Settings"),
         ];
 
         frame.render_widget(
@@ -738,14 +770,20 @@ impl<'a> UiRenderer<'a> {
             area,
         );
 
-        for (i, (tab, comp_id, label)) in items.iter().enumerate() {
+        // The state block sits at the bottom of the sidebar and is the first
+        // thing read after the numbers. It states the phase and the listener,
+        // never a decorative summary.
+        let state_rows: u16 = if area.height >= 18 { 3 } else { 0 };
+        let list_bottom = area.y + area.height.saturating_sub(state_rows + 1);
+
+        for (i, (tab, comp_id, number, label)) in items.iter().enumerate() {
             let item_rect = Rect {
                 x: area.x + 1,
-                y: area.y + 1 + (i as u16 * 2),
+                y: area.y + 1 + i as u16,
                 width: area.width.saturating_sub(2),
-                height: 2,
+                height: 1,
             };
-            if item_rect.y + item_rect.height > area.y + area.height {
+            if item_rect.y >= list_bottom {
                 break;
             }
             self.interaction.register_hit_box(*comp_id, item_rect);
@@ -753,9 +791,12 @@ impl<'a> UiRenderer<'a> {
             let selected = self.active_tab == *tab;
             let hovered = self.interaction.is_hovered(*comp_id);
 
-            let (prefix, style) = if selected {
+            let marker = if selected { "▌" } else { " " };
+            let (number_style, label_style) = if selected {
                 (
-                    "▌ ",
+                    Style::default()
+                        .fg(self.theme.accent_bright)
+                        .add_modifier(Modifier::BOLD),
                     Style::default()
                         .bg(self.theme.surface)
                         .fg(self.theme.accent_bright)
@@ -763,35 +804,84 @@ impl<'a> UiRenderer<'a> {
                 )
             } else if hovered {
                 (
-                    "┆ ",
+                    Style::default().fg(self.theme.accent),
                     Style::default()
                         .bg(self.theme.surface_hi)
                         .fg(self.theme.accent)
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                ("  ", Style::default().fg(self.theme.text))
+                (
+                    Style::default().fg(self.theme.muted),
+                    Style::default().fg(self.theme.text),
+                )
             };
 
             let line = Line::from(vec![
-                Span::styled(prefix, Style::default().fg(self.theme.accent)),
-                Span::styled(*label, style),
+                Span::styled(marker, Style::default().fg(self.theme.accent)),
+                Span::styled(format!("{number} "), number_style),
+                Span::styled(format!("{label:<13}"), label_style),
             ]);
-            frame.render_widget(Paragraph::new(vec![line, Line::from("")]), item_rect);
+            frame.render_widget(Paragraph::new(line), item_rect);
+        }
+
+        if state_rows > 0 {
+            let top = area.y + area.height.saturating_sub(state_rows + 1);
+            let phase = self.machine.phase();
+            let listener = self.machine.listener().unwrap_or("no listener bound");
+            let lines = vec![
+                Line::styled(
+                    " STATE",
+                    Style::default()
+                        .fg(self.theme.muted)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", phase.glyph()),
+                        Style::default().fg(match phase {
+                            crate::machine::Phase::Failed => self.theme.err,
+                            crate::machine::Phase::Carrying => self.theme.ok,
+                            crate::machine::Phase::Listening => self.theme.info,
+                            _ => self.theme.accent,
+                        }),
+                    ),
+                    Span::styled(
+                        phase.label(),
+                        Style::default().fg(self.theme.text),
+                    ),
+                ]),
+                Line::styled(
+                    format!(" {}", truncate(listener, area.width.saturating_sub(4) as usize)),
+                    Style::default().fg(self.theme.muted),
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect {
+                    x: area.x + 1,
+                    y: top,
+                    width: area.width.saturating_sub(2),
+                    height: state_rows,
+                },
+            );
         }
     }
 
-    /// Metrics row, orb, and node list, top to bottom.
+    /// State bar, metrics, orb, traffic strip, node list, top to bottom.
     fn dashboard_chunks(area: Rect) -> std::rc::Rc<[Rect]> {
         // The orb wants vertical room to stay round; give it what is spare
-        // after the metrics row and a workable node list.
-        let orb_height = area.height.saturating_sub(5 + 9).clamp(9, 19);
+        // after the fixed rows and a workable node list.
+        let fixed = STATE_BAR_HEIGHT + 5 + TRAFFIC_HEIGHT + 6;
+        let orb_height = area.height.saturating_sub(fixed).clamp(7, 17);
         Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(STATE_BAR_HEIGHT),
                 Constraint::Length(5),
                 Constraint::Length(orb_height),
-                Constraint::Min(6),
+                Constraint::Length(TRAFFIC_HEIGHT),
+                Constraint::Min(5),
             ])
             .split(area)
     }
@@ -838,7 +928,7 @@ impl<'a> UiRenderer<'a> {
         let screen = Rect::new(0, 0, width, height);
         let body = Self::screen_chunks(screen)[1];
         let workspace = Self::body_chunks(body)[1];
-        let nodes = Self::dashboard_chunks(workspace)[2];
+        let nodes = *Self::dashboard_chunks(workspace).last().unwrap_or(&workspace);
         let table = Self::node_table_chunks(Self::node_panel_chunks(nodes)[0])[1];
         // Panel border top and bottom, then the column header row.
         (table.height.saturating_sub(2) as usize).saturating_sub(1)
@@ -847,9 +937,111 @@ impl<'a> UiRenderer<'a> {
     fn render_dashboard(&mut self, frame: &mut Frame, area: Rect) {
         let chunks = Self::dashboard_chunks(area);
 
-        self.render_metrics_panel(frame, chunks[0]);
-        self.render_connect_hero(frame, chunks[1]);
-        self.render_nodes_and_latency(frame, chunks[2]);
+        self.render_state_bar(frame, chunks[0]);
+        self.render_metrics_panel(frame, chunks[1]);
+        self.render_connect_hero(frame, chunks[2]);
+        self.render_traffic_strip(frame, chunks[3]);
+        self.render_nodes_and_latency(frame, chunks[4]);
+    }
+
+    /// Two rows that name the phase, the listener and the reason. This is the
+    /// connection console: it is the same value the state machine logs, not a
+    /// picture of a connection.
+    fn render_state_bar(&mut self, frame: &mut Frame, area: Rect) {
+        if area.height < 1 {
+            return;
+        }
+        let phase = self.machine.phase();
+        let color = match phase {
+            crate::machine::Phase::Failed => self.theme.err,
+            crate::machine::Phase::Carrying => self.theme.ok,
+            crate::machine::Phase::Listening => self.theme.info,
+            crate::machine::Phase::Draining => self.theme.warn,
+            _ => self.theme.accent,
+        };
+        let listener = self
+            .machine
+            .listener()
+            .map(|address| format!("listening on {address}"))
+            .unwrap_or_else(|| "no listener bound".into());
+        let first = Line::from(vec![
+            Span::styled(
+                format!(" {} ", phase.glyph()),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<16}", phase.label()),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(listener, Style::default().fg(self.theme.text)),
+        ]);
+        let second = Line::styled(
+            format!(" {}", self.machine.reason()),
+            Style::default().fg(self.theme.muted),
+        );
+        frame.render_widget(
+            Paragraph::new(vec![first, second]).style(Style::default().bg(self.theme.surface)),
+            area,
+        );
+    }
+
+    /// The sampled traffic shape. Two rows, peak-preserving decimation, and a
+    /// title that states the sample count, the window and the percentiles.
+    fn render_traffic_strip(&mut self, frame: &mut Frame, area: Rect) {
+        use crate::traffic::{Direction, StripState};
+        let axis = self.traffic.axis();
+        let title = match self.traffic.state() {
+            StripState::Empty => " TRAFFIC · no samples yet · axis only ".to_string(),
+            StripState::Live => format!(
+                " TRAFFIC · {} samples · {} · in p50 {} p95 {} ",
+                axis.samples,
+                if axis.span.is_zero() {
+                    "0 s".to_string()
+                } else {
+                    format!("{} s", axis.span.as_secs())
+                },
+                self.traffic
+                    .p50(Direction::Down)
+                    .map(crate::tokens::Metric::rate)
+                    .unwrap_or_else(|| "unknown".into()),
+                self.traffic
+                    .p95(Direction::Down)
+                    .map(crate::tokens::Metric::rate)
+                    .unwrap_or_else(|| "unknown".into()),
+            ),
+            StripState::Frozen { reason, .. } => format!(
+                " TRAFFIC · frozen: {reason} · {} samples · peak {} ",
+                axis.samples, axis.ceiling_label
+            ),
+        };
+        let block = Block::default()
+            .title(truncate(&title, area.width.saturating_sub(2) as usize))
+            .title_style(self.theme.title_style())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .style(self.theme.card_style());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 8 || inner.height < 2 {
+            return;
+        }
+        let label_width = 4u16;
+        let width = inner.width.saturating_sub(label_width + 1) as usize;
+        let ceiling = axis.ceiling_bps.max(1);
+        let down = self.traffic.row(width, Direction::Down, ceiling);
+        let up = self.traffic.row(width, Direction::Up, ceiling);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(" in ", Style::default().fg(self.theme.ok)),
+                Span::styled(down, Style::default().fg(self.theme.ok)),
+            ]),
+            Line::from(vec![
+                Span::styled("out ", Style::default().fg(self.theme.info)),
+                Span::styled(up, Style::default().fg(self.theme.info)),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_metrics_panel(&mut self, frame: &mut Frame, area: Rect) {
@@ -998,6 +1190,35 @@ impl<'a> UiRenderer<'a> {
         );
 
         self.render_orb_label(frame, inner, geo, state, hovered);
+        // The globe is an illustration and says so, permanently, in the panel
+        // rather than in a help page nobody opens. The second line is the
+        // "why is this here": the two country codes in the names, nothing
+        // observed about this machine or this network.
+        if inner.height >= 7 {
+            let width = inner.width.saturating_sub(2) as usize;
+            let lines = vec![
+                Line::styled(
+                    truncate("illustration, not a location lookup", width),
+                    Style::default().fg(self.theme.muted),
+                ),
+                Line::styled(
+                    truncate(
+                        "why: the route comes from the two country codes in the names you typed",
+                        width,
+                    ),
+                    Style::default().fg(self.theme.border),
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines).alignment(Alignment::Center),
+                Rect {
+                    x: inner.x,
+                    y: inner.y + inner.height.saturating_sub(2),
+                    width: inner.width,
+                    height: 2,
+                },
+            );
+        }
         self.paint_ring_sheen(frame, inner, geo, glow);
         let warp_in_use = warp_in_use(state, self.configs);
         let clock = self.effects.current_time();
@@ -1953,6 +2174,262 @@ impl<'a> UiRenderer<'a> {
 
     /// Shortcut hints drawn as key caps: the key is a filled cap, the label
     /// beside it is dimmed.
+    /// Claimed beside measured. The line under each row is the part that
+    /// makes the row trustworthy: what it proves and what it does not.
+    fn render_ledger(&mut self, frame: &mut Frame, area: Rect) {
+        let block = Block::default()
+            .title(" LEDGER · claimed vs measured ")
+            .title_style(self.theme.title_style())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .style(self.theme.card_style());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 30 || inner.height < 4 {
+            return;
+        }
+        let width = inner.width as usize;
+        let age = self
+            .ledger
+            .newest_age(self.now);
+        let as_of = match age {
+            Some(age) => format!("evidence as of {}", crate::tokens::Metric::age(age.as_secs())),
+            None => "nothing measured yet".to_string(),
+        };
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", self.ledger.headline()),
+                    Style::default().fg(self.theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(as_of, Style::default().fg(self.theme.muted)),
+            ]),
+            Line::styled(
+                " Measured means observed in this session. Unrun checks stay unrun until you start them.",
+                Style::default().fg(self.theme.muted),
+            ),
+            Line::from(""),
+        ];
+
+        let title_w = 16usize;
+        let claim_w = ((width.saturating_sub(title_w)) * 44) / 100;
+        let measured_w = width.saturating_sub(title_w + claim_w).max(8);
+        let capacity = (inner.height as usize).saturating_sub(lines.len()) / 2;
+        for row in self.ledger.rows().iter().take(capacity) {
+            let measured_color = match &row.measured {
+                Measurement::Measured { .. } => self.theme.ok,
+                Measurement::NotChecked { .. } => self.theme.warn,
+                Measurement::Unavailable { .. } => self.theme.muted,
+                Measurement::Failed { .. } => self.theme.err,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {:<title_w$}", row.id.title()),
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate(&row.claimed, claim_w),
+                    Style::default().fg(self.theme.text),
+                ),
+                Span::styled(
+                    format!("  {}", truncate(&row.measured.text(), measured_w)),
+                    Style::default().fg(measured_color),
+                ),
+            ]));
+            lines.push(Line::styled(
+                truncate(
+                    &format!("   proves: {} does not prove: {}", row.proves, row.limits),
+                    width,
+                ),
+                Style::default().fg(self.theme.muted),
+            ));
+        }
+        let shown = lines.len().saturating_sub(3) / 2;
+        if shown < self.ledger.rows().len() {
+            lines.push(Line::styled(
+                format!(
+                    " {} more rows; enlarge the window to read them.",
+                    self.ledger.rows().len() - shown
+                ),
+                Style::default().fg(self.theme.muted),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// Self-test results, one check per pair of lines, with the fix under it.
+    fn render_diagnostics(&mut self, frame: &mut Frame, area: Rect) {
+        let block = Block::default()
+            .title(" DIAGNOSTICS · local checks, then the ones that leave this machine ")
+            .title_style(self.theme.title_style())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .style(self.theme.card_style());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width < 30 || inner.height < 3 {
+            return;
+        }
+        let width = inner.width as usize;
+        let mut lines = Vec::new();
+        match self.diagnostics {
+            None => {
+                lines.push(Line::styled(
+                    " No self test has run in this session.",
+                    Style::default().fg(self.theme.text),
+                ));
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled(" r ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "run the local checks: ports, profile parse, MTU. DNS and clock stay unrun until you ask.",
+                        Style::default().fg(self.theme.muted),
+                    ),
+                ]));
+            }
+            Some(report) => {
+                let age = report
+                    .ran_at
+                    .map(|at| self.now.saturating_duration_since(at));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", report.headline()),
+                        Style::default().fg(self.theme.text).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        age.map(|age| format!("last run {} ago", crate::tokens::Metric::age(age.as_secs())))
+                            .unwrap_or_else(|| "no run time".into()),
+                        Style::default().fg(self.theme.muted),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+                let capacity = (inner.height as usize).saturating_sub(3) / 2;
+                for check in report.checks.iter().take(capacity) {
+                    let color = match check.status {
+                        Status::Pass => self.theme.ok,
+                        Status::Warn => self.theme.warn,
+                        Status::Fail => self.theme.err,
+                        Status::Unrun => self.theme.muted,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!(" {} ", check.status.glyph()),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<14}", check.id.title()),
+                            Style::default().fg(self.theme.text).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<12}", check.status.label()),
+                            Style::default().fg(color),
+                        ),
+                        Span::styled(
+                            truncate(&check.detail, width.saturating_sub(30)),
+                            Style::default().fg(self.theme.muted),
+                        ),
+                    ]));
+                    lines.push(Line::styled(
+                        truncate(&format!("     fix: {}", check.fix), width),
+                        Style::default().fg(self.theme.muted),
+                    ));
+                }
+                lines.push(Line::styled(
+                    " r run again   x export redacted bundle ",
+                    Style::default().fg(self.theme.muted),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// The command palette, drawn above everything else except the perf HUD.
+    fn render_palette(&mut self, frame: &mut Frame, screen: Rect) {
+        let Some(palette) = self.palette else {
+            return;
+        };
+        let width = screen.width.saturating_sub(8).min(72).max(36);
+        let rows = (palette.hits().len().min(10) as u16) + 5;
+        let height = rows.min(screen.height.saturating_sub(4)).max(6);
+        let area = Rect {
+            x: screen.x + (screen.width.saturating_sub(width)) / 2,
+            y: screen.y + 3,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .title(" COMMANDS ")
+            .title_style(self.theme.title_style())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.accent))
+            .style(Style::default().bg(self.theme.surface_hi));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 3 {
+            return;
+        }
+        let mut lines = vec![Line::from(vec![
+            Span::styled(" > ", Style::default().fg(self.theme.accent)),
+            Span::styled(
+                truncate(palette.query(), inner.width.saturating_sub(8) as usize),
+                Style::default().fg(self.theme.text),
+            ),
+            Span::styled("▏", Style::default().fg(self.theme.accent)),
+        ])];
+        let list_height = inner.height.saturating_sub(3) as usize;
+        // Keep the highlight inside the visible window. A palette whose
+        // selection can walk off the bottom is a palette with hidden state.
+        let start = palette
+            .selected()
+            .saturating_sub(list_height.saturating_sub(1));
+        if palette.hits().is_empty() {
+            lines.push(Line::styled(
+                " no command matches. Backspace to widen the search.",
+                Style::default().fg(self.theme.muted),
+            ));
+        }
+        for (row, hit) in palette
+            .hits()
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(list_height)
+        {
+            let entry = &crate::palette::ENTRIES[hit.index];
+            let selected = row == palette.selected();
+            let marker = if selected { "▌" } else { " " };
+            let style = if selected {
+                Style::default()
+                    .bg(self.theme.surface)
+                    .fg(self.theme.accent_bright)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text)
+            };
+            let shortcut_width = entry.shortcut.len().min(14);
+            let label_width = inner
+                .width
+                .saturating_sub(shortcut_width as u16 + 4) as usize;
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(self.theme.accent)),
+                Span::styled(format!(" {:<label_width$}", entry.label), style),
+                Span::styled(
+                    format!("{:>shortcut_width$}", entry.shortcut),
+                    Style::default().fg(self.theme.muted),
+                ),
+            ]));
+        }
+        lines.push(Line::styled(
+            " Enter run   ↑↓ choose   Esc close ",
+            Style::default().fg(self.theme.muted),
+        ));
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn render_footer(&mut self, frame: &mut Frame, area: Rect) {
         use unicode_width::UnicodeWidthStr;
 

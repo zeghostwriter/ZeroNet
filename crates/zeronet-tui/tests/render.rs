@@ -49,10 +49,17 @@ struct Harness {
     cpu_history: Vec<f32>,
     activity_sort: zeronet_tui::ui_activity::ActivitySort,
     finder_status: Option<String>,
+    machine: zeronet_tui::machine::Machine,
+    traffic: zeronet_tui::traffic::TrafficStrip,
+    ledger: zeronet_tui::evidence::Ledger,
+    diagnostics: Option<zeronet_tui::diagnostics::Report>,
+    palette: Option<zeronet_tui::palette::Palette>,
+    now: std::time::Instant,
 }
 
 impl Harness {
     fn new() -> Self {
+        let now = std::time::Instant::now();
         let caps = TerminalCaps {
             depth: ColorDepth::TrueColor,
             animations: true,
@@ -90,6 +97,16 @@ impl Harness {
             cpu_history: Vec::new(),
             activity_sort: Default::default(),
             finder_status: None,
+            machine: zeronet_tui::machine::Machine::new(now),
+            traffic: zeronet_tui::traffic::TrafficStrip::new(120),
+            ledger: zeronet_tui::evidence::Ledger::build(
+                &zeronet_tui::evidence::Claim::default(),
+                &zeronet_tui::evidence::Observed::default(),
+                now,
+            ),
+            diagnostics: None,
+            palette: None,
+            now,
         }
     }
 
@@ -103,6 +120,12 @@ impl Harness {
             effects: &mut self.effects,
             settings: &self.settings,
             stats: &self.stats,
+            machine: &self.machine,
+            traffic: &self.traffic,
+            ledger: &self.ledger,
+            diagnostics: self.diagnostics.as_ref(),
+            palette: self.palette.as_ref(),
+            now: self.now,
             active_tab: self.active_tab,
             servers: &self.servers,
             configs: &self.configs,
@@ -161,6 +184,12 @@ impl Harness {
                     effects: &mut self.effects,
                     settings: &self.settings,
                     stats: &self.stats,
+                    machine: &self.machine,
+                    traffic: &self.traffic,
+                    ledger: &self.ledger,
+                    diagnostics: self.diagnostics.as_ref(),
+                    palette: self.palette.as_ref(),
+                    now: self.now,
                     active_tab: self.active_tab,
                     servers: &self.servers,
                     configs: &self.configs,
@@ -1009,7 +1038,7 @@ fn every_advertised_ctrl_shortcut_resolves_to_a_command() {
         ('e', Command::ExportAll),
         ('f', Command::Find),
         ('g', Command::ShowQrCode),
-        ('k', Command::ScanQrImage),
+        ('k', Command::OpenPalette),
         ('l', Command::TestLatency),
         ('n', Command::NewProfile),
         ('o', Command::OpenFile),
@@ -1599,6 +1628,12 @@ fn the_opening_slit_is_painted_as_a_lit_bar() {
                 effects: &mut h.effects,
                 settings: &h.settings,
                 stats: &h.stats,
+                machine: &h.machine,
+                traffic: &h.traffic,
+                ledger: &h.ledger,
+                diagnostics: h.diagnostics.as_ref(),
+                palette: h.palette.as_ref(),
+                now: h.now,
                 active_tab: h.active_tab,
                 servers: &h.servers,
                 configs: &h.configs,
@@ -2116,6 +2151,7 @@ fn the_status_sweep_stays_over_the_text_it_reports_on() {
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
     let mut furthest = 0u16;
     let mut nearest = u16::MAX;
+    let pill_start = zeronet_tui::ui::SIDEBAR_WIDTH + 1;
     for _ in 0..40 {
         // 0.04 per tick, so forty ticks walk the phase right around.
         h.effects.advance_tick();
@@ -2143,12 +2179,13 @@ fn the_status_sweep_stays_over_the_text_it_reports_on() {
         furthest > 0,
         "no sweep was painted at all, so this proves nothing"
     );
+    let pill_start = zeronet_tui::ui::SIDEBAR_WIDTH + 1;
     assert!(
-        nearest >= 25,
+        nearest >= pill_start,
         "the status sweep reached column {nearest}, spilling into the space before the pill"
     );
     assert!(
-        furthest < 36,
+        furthest < pill_start + 11,
         "the status sweep reached column {furthest} of 200, extending beyond the status bar"
     );
 }
@@ -2165,6 +2202,7 @@ fn the_status_sweep_stays_inside_disconnected_status_bar() {
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
     let mut furthest = 0u16;
     let mut nearest = u16::MAX;
+    let pill_start = zeronet_tui::ui::SIDEBAR_WIDTH + 1;
     for _ in 0..40 {
         h.effects.advance_tick();
         terminal
@@ -2185,11 +2223,11 @@ fn the_status_sweep_stays_inside_disconnected_status_bar() {
     // " DISCONNECTED " is 14 cells wide, columns 25..=38.
     assert!(furthest > 0);
     assert!(
-        nearest >= 25,
+        nearest >= pill_start,
         "the status sweep reached column {nearest}, spilling into the space before the pill"
     );
     assert!(
-        furthest < 39,
+        furthest < pill_start + 14,
         "the status sweep reached column {furthest} of 200, extending beyond the status bar"
     );
 }
@@ -2376,20 +2414,39 @@ fn unicode_profile_names_keep_the_table_columns_aligned() {
 #[test]
 fn a_toast_with_wide_characters_wraps_inside_its_box() {
     let mut h = Harness::new();
+    // The entrance slide is a timing-dependent position; this test is about
+    // how the text wraps once the toast has landed.
+    h.toasts.set_animated(false);
     h.toasts
         .info("連線成功 サーバーに接続しました 🚀🚀🚀 اتصال برقرار شد — 東京 高速ノード 経由");
     let buf = draw_buffer(&mut h, 120, 40);
 
     // The toast is 46 cells wide, two cells in from the right edge.
     let (left, right) = (120 - 48, 120 - 48 + 45);
-    let rows: Vec<u16> = (0..40)
-        .filter(|&y| buf[(left, y)].symbol() == "│")
-        .collect();
-    assert!(rows.len() >= 2, "the message should need several rows");
-    for y in rows {
+    // Find the toast's own box, by its top-left corner, rather than trusting
+    // that no other panel shares this column. The dashboard's metric cards
+    // also draw a border at x=72, and a toast sits over them.
+    let top = (0..40u16)
+        .find(|&y| buf[(left, y)].symbol() == "╭")
+        .expect("no toast box was drawn");
+    let bottom = (top + 1..40u16)
+        .find(|&y| buf[(left, y)].symbol() == "╰")
+        .expect("the toast box has no bottom border");
+    assert!(
+        bottom - top >= 3,
+        "the message should need several rows, got {bottom}-{top}"
+    );
+    for y in top..=bottom {
+        let expected = if y == top {
+            "╮"
+        } else if y == bottom {
+            "╯"
+        } else {
+            "│"
+        };
         assert_eq!(
             buf[(right, y)].symbol(),
-            "│",
+            expected,
             "row {y}: text overflowed the toast's right border"
         );
     }
@@ -2518,6 +2575,12 @@ fn a_live_session_shows_its_protocol_clock_and_speed_graphs() {
                 effects: &mut h.effects,
                 settings: &h.settings,
                 stats: &h.stats,
+                machine: &h.machine,
+                traffic: &h.traffic,
+                ledger: &h.ledger,
+                diagnostics: h.diagnostics.as_ref(),
+                palette: h.palette.as_ref(),
+                now: h.now,
                 active_tab: ActiveTab::Dashboard,
                 servers: &h.servers,
                 configs: &h.configs,
@@ -3666,5 +3729,169 @@ fn a_selected_text_box_is_drawn_selected() {
     assert!(
         !selected.is_empty(),
         "the whole address should share one selection background: {backgrounds:?}"
+    );
+}
+
+// ------------------------------------------------- new surfaces
+
+#[test]
+fn the_ledger_separates_claim_from_measurement() {
+    let mut h = Harness::new();
+    h.active_tab = ActiveTab::Ledger;
+    let frame = h.draw(150, 44);
+    assert!(frame.contains("LEDGER · claimed vs measured"));
+    assert!(frame.contains("not checked"), "unrun rows must say so");
+    assert!(
+        frame.contains("unavailable: the engine does not report handshake timing"),
+        "the engine's silence must be named, not zeroed:\n{frame}"
+    );
+    assert!(frame.contains("proves:") && frame.contains("does not prove:"));
+    assert!(
+        !frame.contains("measured") || frame.contains("rows measured"),
+        "nothing but the tunnel claim should be measured at startup"
+    );
+}
+
+#[test]
+fn diagnostics_before_a_run_offers_exactly_one_next_action() {
+    let mut h = Harness::new();
+    h.active_tab = ActiveTab::Diagnostics;
+    let frame = h.draw(150, 44);
+    assert!(frame.contains("No self test has run"));
+    assert!(frame.contains("run the local checks"));
+    assert!(!frame.contains("pass"), "an unrun check is not a pass");
+}
+
+#[test]
+fn diagnostics_after_a_run_shows_status_and_fix() {
+    use zeronet_tui::diagnostics::{Inputs, Report};
+    let mut h = Harness::new();
+    h.active_tab = ActiveTab::Diagnostics;
+    let parse = |_: &str| Ok("vless".to_string());
+    let report = Report::run(
+        &Inputs {
+            socks_port: 0,
+            http_port: 0,
+            mtu: 1500,
+            profile: Some("{}"),
+            parse: &parse,
+            dns: None,
+            dns_name: "cloudflare.com",
+            clock_skew_ms: None,
+            clock_error: None,
+        },
+        h.now,
+    );
+    h.diagnostics = Some(report);
+    let frame = h.draw(150, 44);
+    assert!(frame.contains("pass"));
+    assert!(frame.contains("not checked"));
+    assert!(frame.contains("fix:"));
+}
+
+#[test]
+fn the_palette_is_searchable_and_names_its_chords() {
+    let mut h = Harness::new();
+    h.palette = Some(zeronet_tui::palette::Palette::new());
+    let frame = h.draw(120, 40);
+    assert!(frame.contains("COMMANDS"));
+    assert!(frame.contains("Connect or disconnect"));
+    assert!(frame.contains("Enter"));
+
+    let mut palette = zeronet_tui::palette::Palette::new();
+    for c in "ledger".chars() {
+        palette.push_char(c);
+    }
+    h.palette = Some(palette);
+    let frame = h.draw(120, 40);
+    assert!(frame.contains("Go to Ledger"));
+
+    let mut palette = zeronet_tui::palette::Palette::new();
+    for c in "palette".chars() {
+        palette.push_char(c);
+    }
+    h.palette = Some(palette);
+    let frame = h.draw(120, 40);
+    assert!(frame.contains("Ctrl+K"), "the palette must be findable by chord");
+}
+
+#[test]
+fn the_sidebar_is_numbered_and_names_every_screen() {
+    let mut h = Harness::new();
+    let frame = h.draw(140, 44);
+    for number in ["01", "02", "03", "04", "05", "06", "07", "08"] {
+        assert!(frame.contains(number), "sidebar is missing {number}:\n{frame}");
+    }
+    for name in ["Dashboard", "Subscriptions", "IP Scanner", "My server", "Activity", "Settings", "Ledger", "Diagnostics"] {
+        assert!(frame.contains(name), "sidebar is missing {name}");
+    }
+}
+
+#[test]
+fn an_idle_dashboard_draws_an_axis_and_says_there_are_no_samples() {
+    let mut h = Harness::new();
+    let frame = h.draw(140, 44);
+    assert!(frame.contains("TRAFFIC · no samples yet"));
+    assert!(frame.contains("idle"));
+    assert!(frame.contains("no listener bound"));
+    assert!(frame.contains("illustration, not a location lookup"));
+    assert!(frame.contains("why: the route comes from the two country codes"));
+}
+
+/// Write the design screenshots. Ignored by default because it writes files;
+/// run with `ZERONET_DESIGN_SCREENS=../../docs/design/screens cargo test -p
+/// zeronet-tui --test render write_design_frames -- --ignored`.
+#[test]
+#[ignore]
+fn write_design_frames() {
+    let dir = std::env::var("ZERONET_DESIGN_SCREENS")
+        .unwrap_or_else(|_| "../../docs/design/screens".to_string());
+    std::fs::create_dir_all(&dir).expect("create screens directory");
+    let tabs = [
+        (ActiveTab::Dashboard, "dashboard"),
+        (ActiveTab::Subscriptions, "subscriptions"),
+        (ActiveTab::IpScanner, "ip-scanner"),
+        (ActiveTab::Servers, "my-server"),
+        (ActiveTab::Activity, "activity"),
+        (ActiveTab::Settings, "settings"),
+        (ActiveTab::Ledger, "ledger"),
+        (ActiveTab::Diagnostics, "diagnostics"),
+    ];
+    for theme_key in ["golden-dark", "paper", "contrast"] {
+        for width in [120u16, 160, 200] {
+            for (tab, name) in tabs {
+                let mut h = Harness::new();
+                h.theme = Theme::from_setting(&h.caps, theme_key);
+                h.active_tab = tab;
+                let frame = h.draw(width, 44);
+                let path = format!("{dir}/{width}-{theme_key}-{name}.txt");
+                std::fs::write(&path, frame).expect("write frame");
+            }
+        }
+    }
+}
+
+/// Rendering cost for the dashboard, measured rather than claimed.
+///
+/// Run: `cargo test -p zeronet-tui --release --test render
+/// measure_draw_budget -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_draw_budget() {
+    let mut h = Harness::new();
+    for _ in 0..10 {
+        std::hint::black_box(h.draw(160, 44));
+    }
+    let runs = 500u32;
+    let start = std::time::Instant::now();
+    for _ in 0..runs {
+        std::hint::black_box(h.draw(160, 44));
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "dashboard 160x44: {} runs in {:?}, {:.3} ms per draw",
+        runs,
+        elapsed,
+        elapsed.as_secs_f64() * 1000.0 / runs as f64
     );
 }

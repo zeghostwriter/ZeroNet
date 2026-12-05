@@ -42,6 +42,56 @@ pub async fn real_delay(socks_port: u16) -> Result<Duration, String> {
 }
 
 async fn real_delay_inner(socks_port: u16) -> Result<Duration, String> {
+    let (elapsed, body, status) = socks_get(socks_port, PROBE_HOST, "/generate_204").await?;
+    if !(status.starts_with('2') || status.starts_with('3')) {
+        return Err(format!("the probe answered with HTTP {status}, not 204"));
+    }
+    let _ = body;
+    Ok(elapsed)
+}
+
+/// The address the far end saw, and how long the request took.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExitProbe {
+    pub ip: String,
+    pub first_byte: Duration,
+}
+
+/// Ask one endpoint, through the local tunnel, what address it saw.
+///
+/// User-initiated only: the ledger row starts as "not checked" and this runs
+/// when the person asks for it. The endpoint is named in the source, the
+/// request carries no identifier, and nothing is stored beyond the address it
+/// answered with and the time it took.
+pub async fn exit_ip(socks_port: u16) -> Result<ExitProbe, String> {
+    const EXIT_HOST: &str = "api.ipify.org";
+    let (first_byte, body, status) = tokio::time::timeout(
+        REAL_DELAY_TIMEOUT,
+        socks_get(socks_port, EXIT_HOST, "/"),
+    )
+    .await
+    .map_err(|_| format!("no answer within {}s", REAL_DELAY_TIMEOUT.as_secs()))??;
+    if !status.starts_with('2') {
+        return Err(format!("the exit check answered with HTTP {status}"));
+    }
+    let text = String::from_utf8_lossy(&body);
+    let candidate = text.trim();
+    let ip: std::net::IpAddr = candidate
+        .parse()
+        .map_err(|_| "the exit check answered with something that is not an address".to_string())?;
+    Ok(ExitProbe {
+        ip: ip.to_string(),
+        first_byte,
+    })
+}
+
+/// SOCKS5 connect, TLS, one GET. Returns the time to the first response byte,
+/// the body (capped), and the status code.
+async fn socks_get(
+    socks_port: u16,
+    host: &str,
+    path: &str,
+) -> Result<(Duration, Vec<u8>, String), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let started = Instant::now();
@@ -50,20 +100,11 @@ async fn real_delay_inner(socks_port: u16) -> Result<Duration, String> {
         .map_err(|e| format!("the local proxy port {socks_port} is not answering: {e}"))?;
     let _ = stream.set_nodelay(true);
 
-    // Greeting (no authentication), then CONNECT by name so the probe is
+    // Greeting (no authentication), then CONNECT by name so the request is
     // resolved at the far end, as a browser's would be. Both go in one write:
     // the local proxy answers them without waiting on the server.
-    let mut request = vec![
-        0x05,
-        0x01,
-        0x00,
-        0x05,
-        0x01,
-        0x00,
-        0x03,
-        PROBE_HOST.len() as u8,
-    ];
-    request.extend_from_slice(PROBE_HOST.as_bytes());
+    let mut request = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&443u16.to_be_bytes());
     stream
         .write_all(&request)
@@ -113,7 +154,7 @@ async fn real_delay_inner(socks_port: u16) -> Result<Duration, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let server_name = rustls_pki_types::ServerName::try_from(PROBE_HOST)
+    let server_name = rustls_pki_types::ServerName::try_from(host)
         .map_err(|e| e.to_string())?
         .to_owned();
     let mut tls = tokio_rustls::TlsConnector::from(probe_tls_config())
@@ -121,15 +162,14 @@ async fn real_delay_inner(socks_port: u16) -> Result<Duration, String> {
         .await
         .map_err(|e| format!("no secure connection through the server: {e}"))?;
     tls.write_all(
-        format!("GET /generate_204 HTTP/1.1\r\nHost: {PROBE_HOST}\r\nConnection: close\r\n\r\n")
-            .as_bytes(),
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
     )
     .await
     .map_err(|e| format!("the secure connection dropped: {e}"))?;
 
     let mut head = Vec::with_capacity(256);
     let mut chunk = [0u8; 256];
-    while !head.windows(2).any(|w| w == b"\r\n") {
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         let n = tls
             .read(&mut chunk)
             .await
@@ -142,13 +182,29 @@ async fn real_delay_inner(socks_port: u16) -> Result<Duration, String> {
             break;
         }
     }
-    let line = String::from_utf8_lossy(&head);
-    let status = line.split_whitespace().nth(1).unwrap_or("");
-    if status.starts_with('2') || status.starts_with('3') {
-        Ok(started.elapsed())
-    } else {
-        Err(format!("the probe answered with HTTP {status}, not 204"))
+    let first_byte = started.elapsed();
+    let split = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| at + 4)
+        .unwrap_or(head.len());
+    let header = String::from_utf8_lossy(&head[..split]);
+    let status = header
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let mut body = head[split..].to_vec();
+    // The body is a few bytes for both callers; the cap is there so a wrong
+    // endpoint cannot stream without bound.
+    while body.len() < 16 * 1024 {
+        match tls.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
     }
+    Ok((first_byte, body, status))
 }
 
 /// Verifying client config for the traffic check, built once.
