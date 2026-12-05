@@ -18,6 +18,7 @@ members = [
     "crates/zero-scanner",
     "crates/zero-discovery",
     "crates/zeronet-tui",
+    "crates/zeronet-gui",
     "crates/zero-tor",
     "crates/zero-masterdns",
     "crates/zero-provision",
