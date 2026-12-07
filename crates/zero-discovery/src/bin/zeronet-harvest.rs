@@ -356,6 +356,11 @@ fn run() -> Result<(), String> {
         .collect::<Vec<_>>()
         .join("\n");
     text.push('\n');
+    // The list says when it was built, so a client can tell a cached copy from
+    // a current one (`zero_discovery::feed` reads it). It is a comment line:
+    // anything that does not know the marker skips it like any other line that
+    // is not a link.
+    let text = format!("#published {}\n{text}", unix_now());
     std::fs::write(&args.out, text)
         .map_err(|e| format!("cannot write {}: {e}", args.out.display()))?;
     eprintln!(
@@ -825,10 +830,20 @@ fn merge(args: impl Iterator<Item = String>) -> Result<(), String> {
     let rest = read(Some(rest.ok_or("--rest is required")?))?;
     let drop = read(drop)?;
     let out = out.ok_or("--out is required")?;
-    let text = merged(&top, &rest, &drop);
+    let body = merged(&top, &rest, &drop);
+    let configs = body.lines().filter(|line| !line.trim().is_empty()).count();
+    let text = format!("#published {}\n{body}", unix_now());
     std::fs::write(&out, &text).map_err(|e| format!("cannot write {out}: {e}"))?;
-    eprintln!("{} configs written to {out}", text.lines().count());
+    eprintln!("{configs} configs written to {out}");
     Ok(())
+}
+
+/// Seconds since the Unix epoch, or 0 on a clock set before it.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// The server a link names, or `None` for a line that is not a config.

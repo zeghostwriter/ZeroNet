@@ -120,6 +120,55 @@ fn paths(cache_dir: &Path, id: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+/// How old a published list may be before a fresher mirror is preferred.
+///
+/// Above the harvest's two-hour cadence, so an ordinary list is not chased,
+/// and far below jsDelivr's twelve-hour branch cache, which is what this is
+/// here to catch.
+///
+/// The harvest that writes `verified.txt` republishes it every two hours, but
+/// jsDelivr caches a branch for twelve. A host can therefore keep serving a
+/// genuine, correctly signed body that is hours out of date, and the app would
+/// test servers that stopped existing in the meantime. The body carries
+/// `#published <unix seconds>` so a client can tell, and a mirror that is
+/// fresher wins. Lists without the line are unaffected: there is nothing to
+/// compare, so the first address that answers is still the answer.
+const MAX_AGE_SECS: i64 = 150 * 60;
+
+/// Seconds since the Unix epoch, or 0 if the clock is before it (which only
+/// happens on a machine with a badly wrong clock, where every age is wrong
+/// anyway).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The publish time a list declares in its first lines, if it declares one.
+///
+/// The marker is `#published <unix seconds>` on a line of its own; comments
+/// and blank lines may precede it. A body that does not carry it returns
+/// `None`, which callers treat as "cannot judge", never as "stale".
+fn body_published(body: &str) -> Option<i64> {
+    body.lines()
+        .take(8)
+        .take_while(|line| {
+            let line = line.trim_start();
+            line.starts_with('#') || line.is_empty()
+        })
+        .find_map(|line| line.trim_start().strip_prefix("#published "))
+        .and_then(|value| value.trim().parse::<i64>().ok())
+}
+
+/// Keep the freshest of the bodies that were too old to accept, so the caller
+/// still gets a list when no mirror is fresher.
+fn keep_freshest_stale(slot: &mut Option<(i64, FeedResult)>, at: i64, result: FeedResult) {
+    if slot.as_ref().is_none_or(|(best, _)| at > *best) {
+        *slot = Some((at, result));
+    }
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
     std::fs::write(&temporary, contents)?;
@@ -218,6 +267,10 @@ pub async fn fetch_feed(
     });
 
     let mut last_error: Option<String> = None;
+    // The freshest body seen so far that was too old to accept while other
+    // addresses were still untried. Returned only when nothing fresher turns
+    // up: an old list beats no list.
+    let mut stale_best: Option<(i64, FeedResult)> = None;
     for url in std::iter::once(source.url.as_str()).chain(source.mirrors.iter().map(String::as_str))
     {
         // Validators are only replayed for the URL they were issued by: a
@@ -246,11 +299,24 @@ pub async fn fetch_feed(
         match fetched {
             Ok(Fetched::NotModified) => match &cached_body {
                 Some(body) => {
-                    return FeedResult {
+                    let result = FeedResult {
                         status: FeedStatus::NotModified,
                         bytes: body.len(),
                         body: Some(body.clone()),
                         error: None,
+                    };
+                    match body_published(body) {
+                        // No marker, or young enough: this host is the answer.
+                        None => return result,
+                        Some(at) if unix_now().saturating_sub(at) <= MAX_AGE_SECS => return result,
+                        Some(at) => {
+                            tracing::info!(
+                                id = %source.id, %url, published_at = at, max_age = MAX_AGE_SECS,
+                                "this host is still serving a list older than the max age; asking the next address"
+                            );
+                            keep_freshest_stale(&mut stale_best, at, result);
+                            continue;
+                        }
                     }
                 }
                 // Validators are only sent alongside a cached body, so a 304
@@ -285,6 +351,25 @@ pub async fn fetch_feed(
                         }
                     }
                 }
+                let published = body_published(&text);
+                if published.is_some_and(|at| unix_now().saturating_sub(at) > MAX_AGE_SECS) {
+                    let at = published.unwrap_or_default();
+                    tracing::info!(
+                        id = %source.id, %url, published_at = at, max_age = MAX_AGE_SECS,
+                        "this host published a list older than the max age; asking the next address"
+                    );
+                    keep_freshest_stale(
+                        &mut stale_best,
+                        at,
+                        FeedResult {
+                            status: FeedStatus::Ok,
+                            bytes: text.len(),
+                            body: Some(text),
+                            error: None,
+                        },
+                    );
+                    continue;
+                }
                 if let (Some(dir), Some((body_path, meta_path))) = (cache_dir, &files) {
                     let written = std::fs::create_dir_all(dir)
                         .and_then(|()| write_atomic(body_path, text.as_bytes()))
@@ -310,6 +395,15 @@ pub async fn fetch_feed(
             Err(error) => {
                 last_error = Some(error.to_string());
             }
+        }
+    }
+
+    // Nothing fresher answered. An old list still beats no list, but the copy
+    // already on disk can be newer than the one this run downloaded.
+    if let Some((at, result)) = stale_best {
+        let cached_at = cached_body.as_deref().and_then(body_published);
+        if cached_at.is_none_or(|cached| cached <= at) {
+            return result;
         }
     }
 
@@ -452,6 +546,139 @@ mod tests {
         let result = fetch_feed(&source, Some(&dir), Duration::from_secs(3)).await;
         assert_eq!(result.status, FeedStatus::Error);
         assert!(result.body.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A publish time is read only from the top of the file, and only when it
+    /// is a number: a body without one is "cannot judge", never "stale".
+    #[test]
+    fn a_publish_time_is_read_from_the_first_lines() {
+        assert_eq!(
+            body_published("#published 1765000000\nvless://a\n"),
+            Some(1765000000)
+        );
+        assert_eq!(body_published("# a note\n\n#published 42\n"), Some(42));
+        assert_eq!(body_published("vless://a\n#published 42\n"), None);
+        assert_eq!(body_published("#published soon\n"), None);
+        assert_eq!(body_published("vless://a\n"), None);
+    }
+
+    /// jsDelivr caches a branch for twelve hours while the harvest republishes
+    /// every two, so a host can keep serving a genuine, signed, hours-old
+    /// list. A mirror that is fresher must win.
+    #[tokio::test]
+    async fn a_stale_primary_yields_to_a_fresher_mirror() {
+        let old: &'static str = Box::leak(
+            format!("#published {}\nvless://old\n", unix_now() - 6 * 60 * 60).into_boxed_str(),
+        );
+        let fresh: &'static str =
+            Box::leak(format!("#published {}\nvless://new\n", unix_now()).into_boxed_str());
+        let (primary, primary_hits, _) = origin(old).await;
+        let (mirror, mirror_hits, _) = origin(fresh).await;
+        let dir = scratch("stale-primary");
+        let source = FeedSource {
+            id: "stale".into(),
+            url: primary,
+            tier: 0,
+            sig_url: None,
+            mirrors: vec![mirror],
+        };
+        let result = fetch_feed(&source, Some(&dir), Duration::from_secs(3)).await;
+        assert_eq!(result.status, FeedStatus::Ok);
+        assert_eq!(result.body.as_deref(), Some(fresh));
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A current list ends the search at the first address: the mirror is not
+    /// asked, which is what keeps a cold search to one request.
+    #[tokio::test]
+    async fn a_fresh_primary_is_not_second_guessed() {
+        let fresh: &'static str =
+            Box::leak(format!("#published {}\nvless://fresh\n", unix_now()).into_boxed_str());
+        let (primary, _, _) = origin(fresh).await;
+        let (mirror, mirror_hits, _) = origin("vless://mirror\n").await;
+        let dir = scratch("fresh-primary");
+        let source = FeedSource {
+            id: "fresh".into(),
+            url: primary,
+            tier: 0,
+            sig_url: None,
+            mirrors: vec![mirror],
+        };
+        let result = fetch_feed(&source, Some(&dir), Duration::from_secs(3)).await;
+        assert_eq!(result.body.as_deref(), Some(fresh));
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every list published before the marker existed has no publish time,
+    /// and must behave exactly as it did: first address that answers.
+    #[tokio::test]
+    async fn a_list_without_a_publish_time_is_taken_as_before() {
+        let (primary, _, _) = origin("vless://unmarked\n").await;
+        let (mirror, mirror_hits, _) = origin("vless://mirror\n").await;
+        let dir = scratch("unmarked");
+        let source = FeedSource {
+            id: "unmarked".into(),
+            url: primary,
+            tier: 0,
+            sig_url: None,
+            mirrors: vec![mirror],
+        };
+        let result = fetch_feed(&source, Some(&dir), Duration::from_secs(3)).await;
+        assert_eq!(result.body.as_deref(), Some("vless://unmarked\n"));
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A publish time comes from a body, so it is untrusted: the smallest
+    /// i64 must not overflow the age, and must read as ancient.
+    #[test]
+    fn a_nonsense_publish_time_is_treated_as_old() {
+        let body = "#published -9223372036854775808\nvless://a\n";
+        assert_eq!(body_published(body), Some(i64::MIN));
+        assert!(unix_now().saturating_sub(i64::MIN) > MAX_AGE_SECS);
+    }
+
+    /// A download that is older than the copy already on disk must not replace
+    /// it: the cache was filled by a run that saw the same list fresher.
+    #[tokio::test]
+    async fn a_stale_download_does_not_beat_a_fresher_cache() {
+        let fresh: &'static str =
+            Box::leak(format!("#published {}\nvless://cached\n", unix_now()).into_boxed_str());
+        let stale: &'static str = Box::leak(
+            format!("#published {}\nvless://stale\n", unix_now() - 6 * 60 * 60).into_boxed_str(),
+        );
+        let dir = scratch("stale-vs-cache");
+        let (good, _, _) = origin(fresh).await;
+        let first = FeedSource {
+            id: "mixed".into(),
+            url: good,
+            tier: 0,
+            sig_url: None,
+            mirrors: Vec::new(),
+        };
+        let cached = fetch_feed(&first, Some(&dir), Duration::from_secs(3)).await;
+        assert_eq!(cached.body.as_deref(), Some(fresh));
+        // The primary now serves an older body and the mirror is filtered.
+        let (stale_url, _, _) = origin(stale).await;
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let second = FeedSource {
+            id: "mixed".into(),
+            url: stale_url,
+            tier: 0,
+            sig_url: None,
+            mirrors: vec![format!("http://127.0.0.1:{dead}/feed.txt")],
+        };
+        let result = fetch_feed(&second, Some(&dir), Duration::from_secs(3)).await;
+        assert_eq!(result.body.as_deref(), Some(fresh));
+        assert_eq!(result.status, FeedStatus::Cached);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

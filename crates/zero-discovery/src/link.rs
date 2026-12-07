@@ -658,6 +658,18 @@ pub(crate) mod tests {
     pub const HYSTERIA2: &str =
         "hysteria2://secret@203.0.113.20:443?security=tls&sni=h2.example.com#hy2";
 
+    /// The publish marker the harvest writes at the top of `verified.txt` is a
+    /// comment, not a server: a feed carrying it must yield exactly the links
+    /// it had before the marker existed.
+    #[test]
+    fn a_publish_marker_is_not_a_config() {
+        let body = format!("#published 1765000000\n{WS_TLS}\n");
+        let (candidates, _) = parse_candidates(&body, &HashSet::new());
+        assert_eq!(candidates.len(), 1);
+        let (feed, _) = super::parse_feed_candidates(&body, &HashSet::new());
+        assert_eq!(feed.len(), 1);
+    }
+
     pub const MASTERDNS: &str =
         "masterdns://k3y@t.example.com?server=203.0.113.7&resolvers=8.8.8.8#My%20DNS";
 

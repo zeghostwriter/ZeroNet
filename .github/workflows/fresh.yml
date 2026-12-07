@@ -107,13 +107,18 @@ jobs:
           new/bin/zeronet-harvest merge --top new/fresh.txt --drop old-fresh.txt \
             --rest current.txt --out verified.txt
           cp new/fresh.txt new/fresh-state.json .
-          if cmp -s verified.txt current.txt && cmp -s fresh.txt old-fresh.txt \
+          # The publish marker changes every run, so it is not part of "did the
+          # list change": compare the bodies without it, or every run would
+          # commit, re-sign and purge the CDN.
+          body() { sed '1{/^#published /d}' "$1"; }
+          if cmp -s <(body verified.txt) <(body current.txt) \
+              && cmp -s <(body fresh.txt) <(body old-fresh.txt) \
               && cmp -s fresh-state.json old-state.json; then
             echo "Nothing changed."
           else
             echo "changed=yes" >> "$GITHUB_OUTPUT"
           fi
-          echo "$(grep -c . fresh.txt || true) fresh configs at the top"
+          echo "$(grep -c . <(body fresh.txt) || true) fresh configs at the top"
       - name: sign the list
         if: steps.merge.outputs.changed == 'yes'
         env:
