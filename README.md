@@ -81,6 +81,12 @@
 
 **ترتیب WARP** (تنظیمات ← اتصال): **هیبرید** اول یک سرور پیدا‌شده را وصل می‌کند و کلودفلر را از راه آن می‌رساند، پس شبکه‌ی شما فقط همان سرور را می‌بیند. **هیبرید برعکس** اول به کلودفلر وصل می‌شود و سرور را از داخل آن می‌رساند، پس به سرورهایی هم می‌رسد که شبکه‌ی شما بسته است. اگر در حالت هیبرید هیچ سروری کلودفلر را نرساند، خودش مستقیم وصل می‌شود. در گوشی پیش‌فرض **خودکار** است: اول هیبرید برعکس امتحان می‌شود و اگر هیچ سروری از راه کلودفلر کار نکرد، هیبرید.
 
+**پسیفون / آتر:** اگر Psiphon یا Aether روی همین دستگاه باز است، یک لینک
+`psiphon://` (یا `aether://`) را به‌عنوان پروفایل بچسبانید — `psiphon://1080`
+پورت را ثابت می‌کند و بدون پورت، زیرونت خودش لیسنر را پیدا می‌کند. می‌تواند
+خودِ سرور باشد یا یک پله‌ی `dialerProxy` زیر پروفایل دیگر. فقط TCP، مثل هر
+کلاینتی که از پسیفون رد می‌شود.
+
 **برنامه‌های دیگر:**
 - **تلگرام:** Settings ←&rlm; Advanced ←&rlm; Connection type ←&rlm; **Use system proxy**. در لینوکس بعد از روشن‌کردن پروکسی، تلگرام را کامل ببندید و دوباره باز کنید.
 - **فایرفاکس:** Settings ←&rlm; Network Settings ←&rlm; **Use system proxy settings**.
@@ -175,6 +181,12 @@ menus, clicks. When you double-click it, it opens its own terminal window.
 
 **WARP order** (Settings → Connection): **Hybrid** dials a found server first and reaches Cloudflare through it, so your network only sees that server. **Reverse hybrid** dials Cloudflare first and reaches the server from inside it, which also reaches servers your network blocks. If no server can carry Cloudflare in Hybrid, it dials Cloudflare directly instead. On the phone the default is **Auto**: reverse hybrid is tried first, and hybrid when no server works through Cloudflare.
 
+**Psiphon / Aether:** if Psiphon or Aether is running on this machine, paste a
+`psiphon://` (or `aether://`) link as a profile — `psiphon://1080` pins the port,
+and no port means Zray finds the listener itself. It can be the server, or a
+`dialerProxy` hop under another profile. TCP only, like every client that chains
+through Psiphon.
+
 **Other apps:**
 - **Telegram:** Settings → Advanced → Connection type → **Use system proxy**.
   On Linux, Telegram reads the proxy only when it starts, so fully quit it
@@ -199,7 +211,8 @@ the release (`.github/workflows/release.yml`).
 | Path | What it is |
 |---|---|
 | `crates/` | **Zray-core**, the Rust workspace: protocols, transports, DNS, routing, evasion, discovery, TUN, and the mobile FFI (`zray-mobile`). |
-| `crates/zeronet-tui/` | The ZeroNet desktop app. |
+| `crates/zeronet-tui/` | The ZeroNet desktop app (terminal window). |
+| `crates/zeronet-desktop/` | The graphical desktop window, rebuilt; see `docs/design/06-desktop-gui-v2.md`. |
 | `ZeroNet-Mobile/` | The Android app (Kotlin/Compose), which loads the core as a native library. |
 | `packaging/` | Icons and desktop metadata used by the release builds. |
 | `docs/` | Benchmarks, protocol specs, and design notes. |

@@ -936,10 +936,7 @@ impl<'a> App<'a> {
             .await
             .map(|result| result.is_ok())
             .unwrap_or(false);
-            let _ = events.send(app_tasks::BgEvent::ListenerProbe {
-                address,
-                reachable,
-            });
+            let _ = events.send(app_tasks::BgEvent::ListenerProbe { address, reachable });
         });
     }
 
@@ -957,8 +954,7 @@ impl<'a> App<'a> {
         let events = self.bg.tx.clone();
         tokio::task::spawn_blocking(move || {
             let parse = |raw: &str| {
-                zeronet_tui::daemon::validate_profile(raw, &options)
-                    .map(|_| profile_protocol(raw))
+                zeronet_tui::daemon::validate_profile(raw, &options).map(|_| profile_protocol(raw))
             };
             let resolver = system_resolver();
             let resolve = |name: &str| -> Result<String, String> {
@@ -977,7 +973,7 @@ impl<'a> App<'a> {
                     if addresses.len() == 1 { "" } else { "es" }
                 ))
             };
-            let dns: Option<&dyn Fn(&str) -> Result<String, String>> =
+            let dns: Option<zeronet_tui::diagnostics::DnsResolver<'_>> =
                 if raw.is_empty() { None } else { Some(&resolve) };
             let (clock_skew_ms, clock_error) = match ntp_skew_ms() {
                 Ok(skew) => (Some(skew), None),
@@ -988,7 +984,11 @@ impl<'a> App<'a> {
                 http_port,
                 mtu,
                 // Without a profile, the parse check is the honest unrun one.
-                profile: if raw.is_empty() { None } else { Some(raw.as_str()) },
+                profile: if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.as_str())
+                },
                 parse: &parse,
                 dns,
                 dns_name: "cloudflare.com",
@@ -1064,9 +1064,7 @@ impl<'a> App<'a> {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join(name);
         match std::fs::write(&path, bundle.to_json()) {
-            Ok(()) => self
-                .toasts
-                .success(format!("Wrote {}", path.display())),
+            Ok(()) => self.toasts.success(format!("Wrote {}", path.display())),
             Err(error) => self
                 .toasts
                 .error(format!("Couldn't write {}: {error}", path.display())),
@@ -2999,11 +2997,11 @@ impl<'a> App<'a> {
             Command::RunExitCheck => {
                 if matches!(
                     self.machine.phase(),
-                    zeronet_tui::machine::Phase::Listening
-                        | zeronet_tui::machine::Phase::Carrying
+                    zeronet_tui::machine::Phase::Listening | zeronet_tui::machine::Phase::Carrying
                 ) {
                     self.begin_exit_check();
-                    self.toasts.info("Running one exit check through the tunnel.");
+                    self.toasts
+                        .info("Running one exit check through the tunnel.");
                 } else {
                     self.toasts
                         .warning("Connect first: an exit check needs a bound listener.");
@@ -3011,7 +3009,8 @@ impl<'a> App<'a> {
             }
             Command::RunDiagnostics => {
                 self.begin_diagnostics();
-                self.toasts.info("Running the local checks and one DNS lookup.");
+                self.toasts
+                    .info("Running the local checks and one DNS lookup.");
             }
             Command::CopyListener => self.copy_listener(),
             Command::ExportBundle => self.export_bundle(),
@@ -6400,7 +6399,7 @@ fn push_form_field(form: &mut ManualProfileForm, c: char) {
 }
 
 fn seed_sample_configs(db: &Database) -> Result<()> {
-    let amnezia_link = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@155.117.13.26:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.googletagmanager.com&fp=chrome&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375&type=tcp&headerType=none#AmneziaVPN";
+    let amnezia_link = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.42:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.googletagmanager.com&fp=chrome&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef&type=tcp&headerType=none#ExampleNode";
 
     let preset = zero_config::IranPreset {
         outbounds: zero_config::presets::outbounds_from_links([amnezia_link]),
@@ -6416,7 +6415,7 @@ fn seed_sample_configs(db: &Database) -> Result<()> {
     let id = db.insert_config(
         "AmneziaVPN (VLESS-Reality)",
         "vless",
-        "155.117.13.26",
+        "203.0.113.42",
         443,
         &amnezia_json,
         None,

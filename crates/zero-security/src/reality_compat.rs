@@ -5,10 +5,12 @@
 //! through the tree". Two separate things drift between Xray releases and both
 //! land here:
 //!
-//! 1. **A version gate.** Xray set a default `minClientVer` of 26.3.27 in
-//!    July 2026. A server that enforces it drops any client reporting less,
-//!    and the symptom is indistinguishable from a wrong public key — the
-//!    server simply pipes the connection to the decoy site.
+//! 1. **A version gate.** Xray's server leaves `minClientVer` unset by
+//!    default, but its config carries the 26.3.27 value operators are invited
+//!    to enable, and some deployments raise it after the hybrid-KEM change.
+//!    A server that enforces a gate drops any client reporting less, and the
+//!    symptom is indistinguishable from a wrong public key — the server
+//!    simply pipes the connection to the decoy site.
 //! 2. **A capability gate.** REALITY derives its authentication key from the
 //!    *same* ephemeral X25519 secret the ClientHello's key share carries. A
 //!    fingerprint profile that does not offer the X25519 group therefore
@@ -20,12 +22,16 @@ use crate::fingerprint::FingerprintProfile;
 use crate::utls_profiles::profile_offers_x25519_key_share;
 
 /// The Xray-core client version this build reports inside the sealed session
-/// id. It is the newest gate value known to be deployed, so claiming it passes
-/// every `minClientVer` currently in the wild while never claiming a version
-/// whose behaviour we do not actually implement.
-pub const REPORTED_CLIENT_VERSION: [u8; 3] = [26, 3, 27];
+/// id. Xray reports its own release here, and a server's `minClientVer` is
+/// compared against it; a deployment that raised the gate after the uTLS
+/// change (26.9.9 and newer are common) would otherwise relay a correctly
+/// authenticated client to the decoy site. The behaviour this build
+/// implements is the hybrid-kem handshake and post-handshake record-length
+/// detection of that line.
+pub const REPORTED_CLIENT_VERSION: [u8; 3] = [26, 11, 9];
 
-/// Xray's default `minClientVer` since July 2026.
+/// The value Xray's configuration documents as the gate operators may enable.
+/// It is not enforced by default; a client must still report at least this.
 pub const DEFAULT_MIN_CLIENT_VERSION: [u8; 3] = [26, 3, 27];
 
 /// Which REALITY key-exchange generation a connection speaks.

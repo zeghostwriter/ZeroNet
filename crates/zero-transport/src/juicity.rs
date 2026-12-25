@@ -83,20 +83,10 @@ async fn connect_quic(
     tls: &zero_security::TlsParams,
 ) -> Result<(h3_quinn::quinn::Endpoint, h3_quinn::quinn::Connection), String> {
     let (endpoint, tls) = tls_client_config(addrs, tls)?;
-    let mut last_error = None;
-    for address in addrs {
-        match endpoint.connect(*address, &tls.server_name) {
-            Ok(connecting) => match connecting.await {
-                Ok(connection) => return Ok((endpoint, connection)),
-                Err(error) => last_error = Some(error.to_string()),
-            },
-            Err(error) => last_error = Some(error.to_string()),
-        }
-    }
-    Err(format!(
-        "Juicity QUIC connect failed: {}",
-        last_error.unwrap_or_else(|| "no candidate succeeded".into())
-    ))
+    let connection =
+        crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, "Juicity QUIC")
+            .await?;
+    Ok((endpoint, connection))
 }
 
 /// Send the one-shot authentication command on a fresh unidirectional stream.
@@ -285,9 +275,13 @@ pub async fn connect(
     // 100 ms "flush the header even with no payload" timer.
     let mut header = vec![NETWORK_TCP];
     header.extend_from_slice(&encode_address(destination)?);
-    send.write_all(&header)
-        .await
-        .map_err(|error| format!("Juicity TCP header: {error}"))?;
+    tokio::time::timeout(
+        crate::relay::QUIC_HANDSHAKE_TIMEOUT,
+        send.write_all(&header),
+    )
+    .await
+    .map_err(|_| "Juicity TCP header timed out".to_string())?
+    .map_err(|error| format!("Juicity TCP header: {error}"))?;
     let (app, worker) = duplex(128 * 1024);
     tokio::spawn(async move {
         crate::relay::bridge_quic_stream(worker, send, recv, "Juicity").await;

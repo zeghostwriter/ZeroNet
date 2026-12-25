@@ -65,12 +65,10 @@ pub struct ExitProbe {
 /// answered with and the time it took.
 pub async fn exit_ip(socks_port: u16) -> Result<ExitProbe, String> {
     const EXIT_HOST: &str = "api.ipify.org";
-    let (first_byte, body, status) = tokio::time::timeout(
-        REAL_DELAY_TIMEOUT,
-        socks_get(socks_port, EXIT_HOST, "/"),
-    )
-    .await
-    .map_err(|_| format!("no answer within {}s", REAL_DELAY_TIMEOUT.as_secs()))??;
+    let (first_byte, body, status) =
+        tokio::time::timeout(REAL_DELAY_TIMEOUT, socks_get(socks_port, EXIT_HOST, "/"))
+            .await
+            .map_err(|_| format!("no answer within {}s", REAL_DELAY_TIMEOUT.as_secs()))??;
     if !status.starts_with('2') {
         return Err(format!("the exit check answered with HTTP {status}"));
     }
@@ -189,11 +187,7 @@ async fn socks_get(
         .map(|at| at + 4)
         .unwrap_or(head.len());
     let header = String::from_utf8_lossy(&head[..split]);
-    let status = header
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .to_string();
+    let status = header.split_whitespace().nth(1).unwrap_or("").to_string();
     let mut body = head[split..].to_vec();
     // The body is a few bytes for both callers; the cap is there so a wrong
     // endpoint cannot stream without bound.

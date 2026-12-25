@@ -1584,6 +1584,9 @@ fn parse_outbound(v: &Value, idx: usize, out: &mut ParseOutput) -> R<Outbound> {
         "anytls" => parse_anytls(settings, &path)?,
         "socks" => parse_socks(settings, &path)?,
         "http" => parse_http_upstream(settings, &path)?,
+        // Aether ships the same Psiphon tunnel-core, so both names mean the
+        // same local listener.
+        "psiphon" | "aether" => parse_psiphon(settings, &path)?,
         "tor" => parse_tor(settings, &path)?,
         "zerov1" | "tide" => parse_tide(settings, &path)?,
         "hysteria2" => parse_hysteria2(settings, &path)?,
@@ -1725,10 +1728,22 @@ fn parse_direct_policy(settings: Option<&Value>, path: &str) -> R<Option<Arc<Dir
             ))
         }
     }
-    if let Some(rules) = settings.get("finalRules").and_then(Value::as_array) {
+    // Xray renamed this key to `firewall` on 2026-11-18 and kept `finalRules`
+    // as a deprecated alias. Prefer the new name when both are present, which
+    // is what its compiler does.
+    let rules_value = settings
+        .get("firewall")
+        .filter(|value| value.is_array())
+        .or_else(|| settings.get("finalRules").filter(|value| value.is_array()));
+    if let Some(rules) = rules_value.and_then(Value::as_array) {
+        let rules_key = if settings.get("firewall").is_some_and(Value::is_array) {
+            "firewall"
+        } else {
+            "finalRules"
+        };
         let mut parsed = Vec::with_capacity(rules.len());
         for (index, rule) in rules.iter().enumerate() {
-            let here = format!("{path}.settings.finalRules[{index}]");
+            let here = format!("{path}.settings.{rules_key}[{index}]");
             let allow = match rule.get("action").and_then(Value::as_str) {
                 Some("allow") => true,
                 Some("block") => false,
@@ -1766,9 +1781,17 @@ fn parse_direct_policy(settings: Option<&Value>, path: &str) -> R<Option<Arc<Dir
                     pattern => ips.push(pattern),
                 }
             }
-            let block_delay_secs = match rule.get("blockDelay") {
-                None | Some(Value::Null) => (30, 90),
-                Some(value) => parse_secs_range(value, 0, &format!("{here}.blockDelay"))?,
+            // `delay` is the current name; `blockDelay` is the deprecated one.
+            let delay = rule.get("delay").filter(|value| !value.is_null());
+            let block_delay_secs =
+                match delay.or_else(|| rule.get("blockDelay").filter(|value| !value.is_null())) {
+                    None => (30, 90),
+                    Some(value) => parse_secs_range(value, 0, &format!("{here}.delay"))?,
+                };
+            let reply = if allow {
+                None
+            } else {
+                parse_firewall_reply(rule.get("reply"), &here)?
             };
             parsed.push(FinalRule {
                 allow,
@@ -1776,11 +1799,44 @@ fn parse_direct_policy(settings: Option<&Value>, path: &str) -> R<Option<Arc<Dir
                 ports,
                 ips,
                 block_delay_secs,
+                reply,
             });
         }
         policy.final_rules = parsed.into_boxed_slice();
     }
     Ok((policy != DirectPolicy::default()).then(|| Arc::new(policy)))
+}
+
+/// The bytes a blocked connection sends before it is closed
+/// (`firewall[].reply`): `http` is a status line and no body, `custom` is
+/// base64 in the config, and `none` or an absent object sends nothing.
+fn parse_firewall_reply(value: Option<&Value>, here: &str) -> R<Option<Arc<[u8]>>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let ty = value
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ty.as_str() {
+        "" | "none" => Ok(None),
+        "http" => Ok(Some(Arc::from(
+            &b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nCache-Control: max-age=3600, public\r\n\r\n"[..],
+        ))),
+        "custom" => {
+            let text = value
+                .get("customResponseData")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|error| format!("{here}.reply.customResponseData is not base64: {error}"))?;
+            Ok(Some(Arc::from(bytes)))
+        }
+        other => Err(format!("{here}.reply.type: unknown reply type {other:?}")),
+    }
 }
 
 /// Parse Freedom's destination-resolution policy without treating an explicit
@@ -1851,7 +1907,14 @@ fn parse_mux(value: Option<&Value>, path: &str) -> R<MuxConfig> {
     };
     Ok(MuxConfig {
         enabled,
-        max_concurrency,
+        // Xray's default when mux is on but no concurrency is named: 128
+        // logical sessions per carrier. Zero used to mean "unlimited" here,
+        // which let one carrier accumulate sessions a server may cap.
+        max_concurrency: if enabled && max_concurrency == 0 {
+            128
+        } else {
+            max_concurrency
+        },
         udp443,
     })
 }
@@ -2132,6 +2195,59 @@ fn parse_upstream(settings: Option<&Value>, path: &str, http: bool) -> R<Outboun
         port,
         auth,
         http,
+    }))
+}
+
+/// A local Psiphon/Aether listener as an outbound.
+///
+/// The settings are deliberately small: `address` defaults to loopback and
+/// `port` is optional, because Psiphon picks its SOCKS port at start-up. Both
+/// the flat shape and Xray's `servers[0]`/`users[0]` shape are accepted so a
+/// hand-written config and a generated one look the same to the parser.
+fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let settings = settings.unwrap_or(&Value::Null);
+    let server = settings
+        .get("servers")
+        .and_then(Value::as_array)
+        .and_then(|servers| servers.first())
+        .unwrap_or(settings);
+    let address = server
+        .get("address")
+        .and_then(Value::as_str)
+        .filter(|address| !address.is_empty())
+        .unwrap_or("127.0.0.1");
+    let port = match server.get("port") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|port| *port > 0 && *port <= u16::MAX as u64)
+                .ok_or_else(|| format!("{path}.settings.port is invalid for psiphon"))?
+                as u16,
+        ),
+    };
+    let user = server
+        .get("users")
+        .and_then(Value::as_array)
+        .and_then(|users| users.first())
+        .unwrap_or(server);
+    let text = |key: &str| {
+        user.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let auth = match (text("user"), text("pass")) {
+        (None, None) => None,
+        (Some(username), Some(password)) => Some(SocksCredential {
+            username: username.into(),
+            password: password.into(),
+        }),
+        _ => return Err(format!("{path}.settings: psiphon needs both user and pass")),
+    };
+    Ok(OutboundProtocol::Psiphon(PsiphonConfig {
+        address: Address::parse_host(address),
+        port,
+        auth,
     }))
 }
 
@@ -2743,6 +2859,28 @@ pub(crate) fn parse_amnezia_wireguard(settings: Option<&Value>, path: &str) -> R
         path,
     )?;
 
+    let amnezia_obj = settings
+        .get("amnezia")
+        .and_then(Value::as_object)
+        .unwrap_or(settings);
+    let cps_slot = |lower: &str, upper: &str| -> Option<Arc<str>> {
+        amnezia_obj
+            .get(lower)
+            .or_else(|| amnezia_obj.get(upper))
+            .or_else(|| settings.get(lower).or_else(|| settings.get(upper)))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from)
+    };
+    let cps = [
+        cps_slot("i1", "I1"),
+        cps_slot("i2", "I2"),
+        cps_slot("i3", "I3"),
+        cps_slot("i4", "I4"),
+        cps_slot("i5", "I5"),
+    ];
+
     Ok(OutboundProtocol::AmneziaWireguard(AmneziaWireguardConfig {
         has_wireguard: true,
         route: WarpRoute::WireGuard,
@@ -2770,6 +2908,7 @@ pub(crate) fn parse_amnezia_wireguard(settings: Option<&Value>, path: &str) -> R
         h2,
         h3,
         h4,
+        cps,
     }))
 }
 
@@ -2868,6 +3007,7 @@ pub(crate) fn parse_warp(settings: Option<&Value>, path: &str) -> R<OutboundProt
                 h2: header(2),
                 h3: header(3),
                 h4: header(4),
+                cps: [None, None, None, None, None],
                 reserved: [0; 3],
                 has_wireguard: false,
                 route,
@@ -4198,6 +4338,10 @@ fn parse_header_map(value: Option<&Value>) -> BTreeMap<Box<str>, Box<str>> {
 }
 
 fn parse_fingerprint(v: Option<&Value>, path: &str) -> R<Fingerprint> {
+    // An absent or empty `fingerprint` is Chrome in Xray, not "no shaping".
+    // `none`/`unshaped` are Zray's explicit opt-out; `unsafe`/`hellogolang`
+    // select the plain TLS stack, which the config validator refuses for
+    // REALITY where uTLS is required.
     let s = v
         .and_then(|t| t.get("fingerprint"))
         .and_then(Value::as_str)
@@ -6195,7 +6339,7 @@ fn parse_reality_mldsa65_verify(settings: &Value, path: &str) -> Result<Option<B
     Ok(Some(bytes.into_boxed_slice()))
 }
 
-fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
     if s.is_empty() {
         return Ok(Vec::new());
@@ -6889,7 +7033,7 @@ mod tests {
         let value = serde_json::json!({"outbounds": [
             {"tag": "tide", "link": "zerov1://IJs62pjNyTJ6lcQI2RTJgw@203.0.113.9:443?key=8IlzK3FhAVnYNxXhX2Xvo8xANX6TjE8-zdHPObMR02A&path=%2Fstatic%2Fabc&security=tls&sni=t.example.com#t",
              "streamSettings": {"sockopt": {"dialerProxy": "reality"}}},
-            {"tag": "reality", "link": "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@203.0.113.7:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=example.com&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375&fp=chrome&type=tcp#r"}
+            {"tag": "reality", "link": "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.7:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=example.com&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef&fp=chrome&type=tcp#r"}
         ]});
         let (config, _) = parse_config(&value).unwrap();
         assert!(matches!(
@@ -8010,5 +8154,79 @@ mod tests {
             std::time::Duration::from_secs(90)
         );
         assert_eq!(&*observatory.subject_selector[0], "proxy");
+    }
+    #[test]
+    fn a_config_without_a_fingerprint_uses_chrome_not_the_unshaped_hello() {
+        let (config, _) = parse_config(&serde_json::json!({
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"vnext": [{
+                    "address": "example.com", "port": 443,
+                    "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]
+                }]},
+                "streamSettings": {"network": "tcp", "security": "tls"}
+            }]
+        }))
+        .unwrap();
+        match &config.outbounds[0].stream.security {
+            Security::Tls(tls) => assert_eq!(tls.fingerprint, Fingerprint::Chrome),
+            other => panic!("expected TLS, got {other:?}"),
+        }
+        assert_eq!(Fingerprint::parse("none"), Some(Fingerprint::Unshaped));
+        assert_eq!(Fingerprint::parse("unsafe"), Some(Fingerprint::Unshaped));
+    }
+
+    #[test]
+    fn freedom_firewall_is_the_new_name_for_final_rules_and_carries_a_reply() {
+        let (config, _) = parse_config(&serde_json::json!({
+            "outbounds": [{
+                "protocol": "freedom",
+                "settings": {
+                    "firewall": [{
+                        "action": "block",
+                        "ip": ["geoip:private"],
+                        "reply": {"type": "http"}
+                    }]
+                }
+            }]
+        }))
+        .unwrap();
+        let OutboundProtocol::Freedom { .. } = &config.outbounds[0].protocol else {
+            panic!("expected freedom");
+        };
+        let policy = config.outbounds[0]
+            .stream
+            .direct
+            .as_ref()
+            .expect("firewall policy");
+        assert_eq!(policy.final_rules.len(), 1);
+        let reply = policy.final_rules[0].reply.as_ref().expect("reply");
+        assert!(reply.starts_with(b"HTTP/1.1 403"));
+    }
+
+    #[test]
+    fn a_psiphon_outbound_parses_both_settings_shapes() {
+        let (config, _) = parse_config(&serde_json::json!({
+            "outbounds": [{"protocol": "psiphon"}]
+        }))
+        .unwrap();
+        match &config.outbounds[0].protocol {
+            OutboundProtocol::Psiphon(p) => {
+                assert_eq!(p.port, None);
+                assert_eq!(p.address.to_string(), "127.0.0.1");
+            }
+            other => panic!("expected psiphon, got {other:?}"),
+        }
+        let (config, _) = parse_config(&serde_json::json!({
+            "outbounds": [{
+                "protocol": "aether",
+                "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            &config.outbounds[0].protocol,
+            OutboundProtocol::Psiphon(p) if p.port == Some(1080)
+        ));
     }
 }

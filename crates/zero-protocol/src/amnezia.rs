@@ -20,6 +20,249 @@ const COOKIE_REPLY: u32 = 3;
 const TRANSPORT_DATA: u32 = 4;
 const MAX_JUNK_COUNT: u16 = 64;
 const MAX_PADDING: u16 = 4096;
+const MAX_CPS_OPS: usize = 64;
+const MAX_CPS_PACKET_LEN: usize = 4096;
+
+/// One compiled instruction of an AmneziaWG 2.0 Custom Protocol Signature (CPS)
+/// template (`I1`–`I5`).
+///
+/// Supported tags match the AmneziaWG 2.0 specification:
+/// - `<b 0xHEX>` literal hex bytes
+/// - `<r N>` `N` cryptographically random bytes
+/// - `<rc N>` `N` random ASCII letters/digits
+/// - `<rd N>` `N` random ASCII digits
+/// - `<t>` 4-byte Unix timestamp (big-endian)
+/// - `<c>` 4-byte monotonic packet counter (big-endian)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpsOp {
+    Bytes(Vec<u8>),
+    RandomBytes(usize),
+    RandomChars(usize),
+    RandomDigits(usize),
+    Timestamp,
+    Counter,
+}
+
+/// One compiled CPS signature datagram template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpsTemplate {
+    ops: Vec<CpsOp>,
+    byte_len: usize,
+}
+
+impl CpsTemplate {
+    /// Parse an AmneziaWG 2.0 CPS tag string (e.g. `<b 0xc00000000108><r 16><t><c>`).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut ops = Vec::new();
+        let mut total = 0usize;
+        let bytes = spec.as_bytes();
+        let mut idx = 0usize;
+
+        while idx < bytes.len() {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            if bytes[idx] != b'<' {
+                return Err(format!(
+                    "AmneziaWG CPS expects '<tag>' at byte {idx}, found '{}'",
+                    bytes[idx] as char
+                ));
+            }
+            let start = idx + 1;
+            let Some(rel_end) = bytes[start..].iter().position(|b| *b == b'>') else {
+                return Err("AmneziaWG CPS has an unclosed '<' tag".into());
+            };
+            let end = start + rel_end;
+            let body = spec[start..end].trim();
+            idx = end + 1;
+
+            if ops.len() >= MAX_CPS_OPS {
+                return Err(format!("AmneziaWG CPS exceeds {MAX_CPS_OPS} tags"));
+            }
+
+            let op = match body {
+                "t" | "T" => {
+                    total += 4;
+                    CpsOp::Timestamp
+                }
+                "c" | "C" => {
+                    total += 4;
+                    CpsOp::Counter
+                }
+                _ => {
+                    let mut parts = body.split_whitespace();
+                    let tag = parts.next().unwrap_or("");
+                    let arg = parts
+                        .next()
+                        .ok_or_else(|| format!("AmneziaWG CPS tag '<{tag}>' is missing its argument"))?;
+                    if parts.next().is_some() {
+                        return Err(format!("AmneziaWG CPS tag '<{body}>' has extra tokens"));
+                    }
+                    match tag {
+                        "b" | "B" => {
+                            let hex = arg
+                                .strip_prefix("0x")
+                                .or_else(|| arg.strip_prefix("0X"))
+                                .unwrap_or(arg);
+                            if hex.is_empty() || !hex.len().is_multiple_of(2) {
+                                return Err(format!("AmneziaWG CPS hex literal '{arg}' must have an even non-empty length"));
+                            }
+                            let mut decoded = Vec::with_capacity(hex.len() / 2);
+                            for pair in hex.as_bytes().chunks_exact(2) {
+                                let pair_str = std::str::from_utf8(pair)
+                                    .map_err(|_| "AmneziaWG CPS hex literal is not UTF-8".to_string())?;
+                                let byte = u8::from_str_radix(pair_str, 16)
+                                    .map_err(|_| format!("AmneziaWG CPS invalid hex byte '{pair_str}'"))?;
+                                decoded.push(byte);
+                            }
+                            total = total.saturating_add(decoded.len());
+                            CpsOp::Bytes(decoded)
+                        }
+                        "r" | "R" => {
+                            let n: usize = arg
+                                .parse()
+                                .map_err(|_| format!("AmneziaWG CPS '<r {arg}>' length is invalid"))?;
+                            total = total.saturating_add(n);
+                            CpsOp::RandomBytes(n)
+                        }
+                        "rc" | "RC" => {
+                            let n: usize = arg
+                                .parse()
+                                .map_err(|_| format!("AmneziaWG CPS '<rc {arg}>' length is invalid"))?;
+                            total = total.saturating_add(n);
+                            CpsOp::RandomChars(n)
+                        }
+                        "rd" | "RD" => {
+                            let n: usize = arg
+                                .parse()
+                                .map_err(|_| format!("AmneziaWG CPS '<rd {arg}>' length is invalid"))?;
+                            total = total.saturating_add(n);
+                            CpsOp::RandomDigits(n)
+                        }
+                        other => return Err(format!("unknown AmneziaWG CPS tag '<{other}>'")),
+                    }
+                }
+            };
+            if total > MAX_CPS_PACKET_LEN {
+                return Err(format!(
+                    "AmneziaWG CPS packet length {total} exceeds {MAX_CPS_PACKET_LEN} bytes"
+                ));
+            }
+            ops.push(op);
+        }
+
+        if ops.is_empty() {
+            return Err("AmneziaWG CPS template is empty".into());
+        }
+        Ok(Self { ops, byte_len: total })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Materialise one UDP signature datagram from this compiled template.
+    pub fn generate(&self, rng: &mut impl Rng, counter: u32, unix_secs: u32) -> Vec<u8> {
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut out = Vec::with_capacity(self.byte_len);
+        for op in &self.ops {
+            match op {
+                CpsOp::Bytes(literal) => out.extend_from_slice(literal),
+                CpsOp::RandomBytes(n) => {
+                    let start = out.len();
+                    out.resize(start + *n, 0);
+                    rng.fill(&mut out[start..]);
+                }
+                CpsOp::RandomChars(n) => {
+                    for _ in 0..*n {
+                        let idx = rng.gen_range(0..ALNUM.len());
+                        out.push(ALNUM[idx]);
+                    }
+                }
+                CpsOp::RandomDigits(n) => {
+                    for _ in 0..*n {
+                        out.push(b'0' + rng.gen_range(0..10u8));
+                    }
+                }
+                CpsOp::Timestamp => out.extend_from_slice(&unix_secs.to_be_bytes()),
+                CpsOp::Counter => out.extend_from_slice(&counter.to_be_bytes()),
+            }
+        }
+        out
+    }
+}
+
+/// Ordered sequence of up to five AmneziaWG 2.0 CPS signature packets (`I1`–`I5`)
+/// sent ahead of handshake initiation to mimic permitted UDP protocols.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpsChain {
+    templates: Vec<CpsTemplate>,
+}
+
+impl CpsChain {
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.templates.len()
+    }
+
+    pub fn from_raw(slots: [Option<&str>; 5]) -> Result<Self, String> {
+        let mut templates = Vec::new();
+        for (idx, slot) in slots.into_iter().enumerate() {
+            if let Some(raw) = slot.map(str::trim).filter(|s| !s.is_empty()) {
+                let compiled = CpsTemplate::parse(raw)
+                    .map_err(|err| format!("I{}: {err}", idx + 1))?;
+                templates.push(compiled);
+            }
+        }
+        Ok(Self { templates })
+    }
+
+    /// Emit all signature packets in order, advancing `*counter` once per chain.
+    pub fn emit(&self, rng: &mut impl Rng, counter: &mut u32) -> Vec<Vec<u8>> {
+        if self.templates.is_empty() {
+            return Vec::new();
+        }
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let c = *counter;
+        *counter = counter.wrapping_add(1);
+        self.templates
+            .iter()
+            .map(|tpl| tpl.generate(rng, c, unix_secs))
+            .collect()
+    }
+}
+
+/// Ready-to-use AmneziaWG 2.0 CPS mimicry presets for strict UDP whitelists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpsPreset {
+    QuicInitial,
+    DnsQuery,
+    SipInvite,
+}
+
+impl CpsPreset {
+    pub fn i1_spec(self) -> &'static str {
+        match self {
+            Self::QuicInitial => "<b 0xc30000000108><r 8><b 0x08><r 8><b 0x004075><r 32>",
+            Self::DnsQuery => "<r 2><b 0x010000010000000000000377777706676f6f676c6503636f6d0000010001>",
+            Self::SipInvite => "<b 0x494e56495445207369703a><rc 8><b 0x406578616d706c652e636f6d205349502f322e300d0a>",
+        }
+    }
+
+    pub fn compile(self) -> CpsChain {
+        CpsChain::from_raw([Some(self.i1_spec()), None, None, None, None])
+            .expect("built-in CPS preset compiles")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeU16 {
@@ -896,5 +1139,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cps_template_parses_all_tags_and_emits_expected_lengths() {
+        let tpl = CpsTemplate::parse("<b 0xc0ffee><r 4><rc 5><rd 3><t><c>").unwrap();
+        assert_eq!(tpl.byte_len(), 3 + 4 + 5 + 3 + 4 + 4);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let pkt = tpl.generate(&mut rng, 0x0102_0304, 0x1122_3344);
+        assert_eq!(pkt.len(), tpl.byte_len());
+        assert_eq!(&pkt[..3], &[0xc0, 0xff, 0xee]);
+        assert!(pkt[7..12].iter().all(|b| b.is_ascii_alphanumeric()));
+        assert!(pkt[12..15].iter().all(|b| b.is_ascii_digit()));
+        assert_eq!(&pkt[15..19], &0x1122_3344u32.to_be_bytes());
+        assert_eq!(&pkt[19..23], &0x0102_0304u32.to_be_bytes());
+    }
+
+    #[test]
+    fn cps_rejects_malformed_hex_and_oversized_packets() {
+        assert!(CpsTemplate::parse("<b 0x123>").is_err());
+        assert!(CpsTemplate::parse("<b 0xzz>").is_err());
+        assert!(CpsTemplate::parse("<r 5000>").is_err());
+        assert!(CpsTemplate::parse("").is_err());
+        assert!(CpsTemplate::parse("<unknown 4>").is_err());
+    }
+
+    #[test]
+    fn built_in_cps_presets_compile_and_advance_counter() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut counter = 10u32;
+        for preset in [CpsPreset::QuicInitial, CpsPreset::DnsQuery, CpsPreset::SipInvite] {
+            let chain = preset.compile();
+            assert_eq!(chain.len(), 1);
+            let emitted = chain.emit(&mut rng, &mut counter);
+            assert_eq!(emitted.len(), 1);
+            assert!(!emitted[0].is_empty());
+        }
+        assert_eq!(counter, 13);
     }
 }

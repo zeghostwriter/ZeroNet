@@ -6,9 +6,11 @@
 
 pub mod amnezia;
 pub mod anytls;
+pub mod dnstt;
 pub mod first_flight;
 mod io_util;
 pub mod masterdns;
+pub mod mtproto;
 pub mod mux;
 pub mod proxy_protocol;
 pub mod reverse;

@@ -296,3 +296,42 @@ engine, the links parse with the apps' own parser), `zero-runtime`
 against an Ubuntu 24.04 container with systemd: both inbounds installed, a
 client connected through each link, usage counted on the right inbound, and
 removal left the machine clean.
+## The default fingerprint is Chrome 155
+
+Xray's uTLS fork (November 2026) made `hellochrome_155` the shape behind the
+unqualified `chrome` alias and behind a missing `fingerprint` key, and narrowed
+`random`/`randomized` to the five profiles that offer `X25519MLKEM768` before
+the standalone `X25519` share. Zray follows both: `chrome`, `hellochrome_auto`
+and an omitted key resolve to 155; `hellochrome_133` stays selectable by name;
+and a random draw can only pick a profile a current REALITY server accepts.
+REALITY's custom ClientHello carries 155's signature-algorithm list and
+`trust_anchors` extension when that shape is selected, so `fp=chrome` and
+`fp=random` both produce the same browser-shaped hello Xray sends.
+
+The version sealed into the REALITY session id is `26.11.9`, Xray's current
+release, rather than the older `26.3.27`: a server that raised `minClientVer`
+after the hybrid-KEM change otherwise relays the connection to its decoy site.
+
+## `firewall` is the new `finalRules`
+
+Xray renamed Freedom's `finalRules` to `firewall` and gave each block rule a
+`reply` (`http` or base64 `custom`). Zray reads both spellings, prefers
+`firewall` when both are present, and answers a blocked connection with the
+configured bytes before closing it. `delay` is read in preference to the
+deprecated `blockDelay`.
+
+## Psiphon and Aether are a local upstream
+
+`psiphon://` and `aether://` (and the same strings as `protocol` in JSON) name
+the SOCKS5/HTTP listener a local Psiphon or Aether client exposes. The link may
+pin a port (`psiphon://1080`) or leave it out; without one the runtime probes the
+ports those clients use, tries SOCKS5 then HTTP `CONNECT`, and remembers the
+pair that answered. TCP only, like the reference clients when chaining through
+Psiphon. This is Zray's own outbound, not an Xray protocol.
+
+## DNS `+local` nameserver forms
+
+`udp+local://`, `tcp+local://`, `tls+local://`, `https+local://` and
+`quic+local://` are accepted. Zray's resolver is the local one today, so the
+suffix names the same transport; it is parsed rather than rejected, which is
+what a config generated for Xray needs.

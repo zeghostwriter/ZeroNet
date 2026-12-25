@@ -239,7 +239,7 @@ pub fn looks_like_config(text: &str) -> bool {
 mod tests {
     use super::*;
 
-    const LINK: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@155.117.13.26:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.googletagmanager.com&fp=chrome&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375&type=tcp#AmneziaVPN";
+    const LINK: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.42:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.googletagmanager.com&fp=chrome&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef&type=tcp#ExampleNode";
 
     /// Re-render a QR as a black-and-white image so the decoder can read it.
     ///
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(configs.len(), 1);
 
         let parsed = zero_config::parse_link(&configs[0]).expect("scanned link parses");
-        assert_eq!(parsed.remark, "AmneziaVPN");
+        assert_eq!(parsed.remark, "ExampleNode");
     }
 
     #[test]

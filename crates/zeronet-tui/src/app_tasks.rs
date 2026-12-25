@@ -413,10 +413,8 @@ impl App<'_> {
                 if reachable {
                     self.listener_failures = 0;
                     if self.machine.should_probe_listener() {
-                        self.machine.apply(
-                            zeronet_tui::machine::Event::ListenerBound { address },
-                            now,
-                        );
+                        self.machine
+                            .apply(zeronet_tui::machine::Event::ListenerBound { address }, now);
                     }
                 } else {
                     self.listener_failures = self.listener_failures.saturating_add(1);
@@ -431,15 +429,14 @@ impl App<'_> {
                         );
                     } else if matches!(
                         phase,
-                        zeronet_tui::machine::Phase::Listening | zeronet_tui::machine::Phase::Carrying
+                        zeronet_tui::machine::Phase::Listening
+                            | zeronet_tui::machine::Phase::Carrying
                     ) && self.listener_failures >= 2
                     {
                         // Two probes in a row is a listener that went away,
                         // not a machine that was busy for 300 ms.
-                        self.machine.apply(
-                            zeronet_tui::machine::Event::ListenerLost { address },
-                            now,
-                        );
+                        self.machine
+                            .apply(zeronet_tui::machine::Event::ListenerLost { address }, now);
                     }
                 }
                 self.rebuild_ledger(now);
@@ -481,8 +478,7 @@ impl App<'_> {
                 match &result {
                     Ok(probe) => {
                         self.observed_exit_ip = Some(probe.ip.clone());
-                        self.observed_first_byte_ms =
-                            Some(probe.first_byte.as_secs_f64() * 1000.0);
+                        self.observed_first_byte_ms = Some(probe.first_byte.as_secs_f64() * 1000.0);
                         self.toasts.success(format!(
                             "Exit check: {} in {}",
                             probe.ip,
@@ -493,8 +489,7 @@ impl App<'_> {
                     }
                     Err(reason) => {
                         self.observed_exit_ip = None;
-                        self.toasts
-                            .warning(format!("Exit check failed: {reason}"));
+                        self.toasts.warning(format!("Exit check failed: {reason}"));
                     }
                 }
                 self.ledger.record(
@@ -1165,10 +1160,8 @@ impl App<'_> {
                 );
             }
             Err(reason) => {
-                self.machine.apply(
-                    zeronet_tui::machine::Event::ParseFailed { reason },
-                    now,
-                );
+                self.machine
+                    .apply(zeronet_tui::machine::Event::ParseFailed { reason }, now);
             }
         }
         let verb = if matches!(action, EngineAction::Connect(_)) {
@@ -1180,10 +1173,8 @@ impl App<'_> {
                 .await?;
             "Switching to"
         };
-        self.machine.apply(
-            zeronet_tui::machine::Event::EngineStarting,
-            Instant::now(),
-        );
+        self.machine
+            .apply(zeronet_tui::machine::Event::EngineStarting, Instant::now());
         self.toasts.info(format!("{verb} {remark}…"));
         Ok(())
     }

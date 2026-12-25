@@ -47,12 +47,7 @@ pub const ENTRIES: &[Entry] = &[
         "Enter",
         &["start", "stop", "tunnel", "vpn"],
     ),
-    e(
-        Command::Connect,
-        "Connect",
-        "",
-        &["start", "dial", "up"],
-    ),
+    e(Command::Connect, "Connect", "", &["start", "dial", "up"]),
     e(
         Command::Disconnect,
         "Disconnect",
@@ -374,7 +369,7 @@ pub fn score(entry: &Entry, query: &str) -> Option<i32> {
             continue;
         }
         let mut found = None;
-        while let Some((index, ch)) = hay.next() {
+        for (index, ch) in hay.by_ref() {
             if ch == wanted {
                 found = Some(index);
                 break;
@@ -398,7 +393,7 @@ pub fn score(entry: &Entry, query: &str) -> Option<i32> {
         matched += 1;
     }
     // Longer queries that still match are more specific.
-    Some(score + matched as i32 * 2)
+    Some(score + matched * 2)
 }
 
 #[cfg(test)]

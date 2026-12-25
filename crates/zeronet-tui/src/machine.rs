@@ -154,7 +154,9 @@ impl FailureKind {
     /// The next action, phrased as a verb. One line, no apology.
     pub fn fix_hint(self) -> &'static str {
         match self {
-            FailureKind::Profile => "Edit the profile field named in the reason, then connect again.",
+            FailureKind::Profile => {
+                "Edit the profile field named in the reason, then connect again."
+            }
             FailureKind::Engine => "Open Activity for the engine's last lines, then retry.",
             FailureKind::Listener => "Check the port in Settings, free it, then connect again.",
             FailureKind::Privilege => "Restart with the privilege helper, or connect without TUN.",
@@ -372,7 +374,10 @@ impl Machine {
             }
 
             Event::ListenerBound { address } => {
-                if !matches!(self.phase, Phase::Arming | Phase::Listening | Phase::Carrying) {
+                if !matches!(
+                    self.phase,
+                    Phase::Arming | Phase::Listening | Phase::Carrying
+                ) {
                     return Outcome::Ignored;
                 }
                 self.listener = Some(address.clone());
@@ -723,7 +728,10 @@ mod tests {
             at(base, 1),
         );
         let count = m.log().count();
-        assert_eq!(m.apply(Event::ConnectRequested, at(base, 2)), Outcome::Ignored);
+        assert_eq!(
+            m.apply(Event::ConnectRequested, at(base, 2)),
+            Outcome::Ignored
+        );
         assert_eq!(m.log().count(), count);
     }
 
@@ -746,7 +754,7 @@ mod tests {
         assert_eq!(m.primary_action(), "Connect");
         m.apply(Event::ConnectRequested, base);
         assert_eq!(m.primary_action(), "Cancel");
-        assert!(m.should_probe_listener() == false);
+        assert!(!m.should_probe_listener());
         m.apply(
             Event::ParseSucceeded {
                 protocol: "ss".into(),

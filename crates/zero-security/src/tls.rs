@@ -919,8 +919,8 @@ mod tests {
         assert_eq!(first_flight.first(), Some(&22), "TLS handshake record");
         assert_eq!(
             first_flight.len(),
-            1721,
-            "Chrome 133 PQ/uTLS first-flight shape"
+            1919,
+            "Chrome 155 PQ/uTLS first-flight shape"
         );
     }
 
@@ -1374,8 +1374,10 @@ mod tests {
             .expect("a signature_algorithms extension");
         assert_eq!(sigalgs.1.len(), 2 + 12 * 2);
         let ids: Vec<u16> = sigalgs.1[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         assert_eq!(ids[0] & 0x0f0f, 0x0a0a, "the first entry is GREASE");
         assert_eq!(
@@ -1387,11 +1389,13 @@ mod tests {
         );
 
         let default_flight = first_flight(client_config(&TlsParams::new("example.com")));
-        assert!(
-            !client_hello_extensions(&default_flight)
+        assert_eq!(
+            client_hello_extensions(&default_flight)
                 .iter()
-                .any(|(kind, _)| *kind == 0xca34),
-            "the default alias must not claim Chrome 155"
+                .find(|(kind, _)| *kind == 0xca34)
+                .map(|(_, body)| body.as_slice()),
+            Some(CHROME_155_TRUST_ANCHORS),
+            "the default alias is Chrome 155 in the November 2026 uTLS fork"
         );
     }
 

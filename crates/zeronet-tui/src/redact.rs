@@ -201,7 +201,11 @@ pub fn redact_text(text: &str) -> String {
             let quoted = chars[i] == '"';
             let key_start = if quoted { i + 1 } else { i };
             let mut key_end = key_start;
-            while key_end < chars.len() && (chars[key_end].is_alphanumeric() || chars[key_end] == '_' || chars[key_end] == '-') {
+            while key_end < chars.len()
+                && (chars[key_end].is_alphanumeric()
+                    || chars[key_end] == '_'
+                    || chars[key_end] == '-')
+            {
                 key_end += 1;
             }
             let key: String = chars[key_start..key_end].iter().collect();
@@ -356,9 +360,7 @@ mod tests {
 
     #[test]
     fn logs_with_pairs_are_redacted() {
-        let line = format!(
-            "engine start id={UUID_SENTINEL} password={PASSWORD_SENTINEL} port=443"
-        );
+        let line = format!("engine start id={UUID_SENTINEL} password={PASSWORD_SENTINEL} port=443");
         let out = redact_text(&line);
         assert!(!out.contains(UUID_SENTINEL));
         assert!(!out.contains(PASSWORD_SENTINEL));

@@ -18,9 +18,9 @@
 
 use zeronet_tui::daemon::{prepare_runnable_config_with, validate_profile, EngineOptions};
 
-const UUID: &str = "245abd35-7efa-4bc8-85d4-a04f3798329f";
+const UUID: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 /// A 32-byte key in Xray's base64url spelling, as `pbk=` carries it.
-const PBK: &str = "F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY";
+const PBK: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
 const SHORT_ID: &str = "ab12cd34";
 const SERVER_NAME: &str = "www.speedtest.net";
 

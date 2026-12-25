@@ -1,0 +1,24 @@
+[package]
+name = "zeronet-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZeroNet desktop window: the graphical client built on the shared daemon, database and engine."
+
+[[bin]]
+name = "zeronet-desktop"
+path = "src/main.rs"
+
+[dependencies]
+zeronet-tui = { workspace = true }
+zero-config = { workspace = true }
+zero-discovery = { workspace = true }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "system_fonts"] }
+egui = "0.37"
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
+serde_json = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+base64 = { workspace = true }
+rustls = { workspace = true }

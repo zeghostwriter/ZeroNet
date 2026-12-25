@@ -17,9 +17,11 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use zero_config::{
     FragmentPackets, Outbound, OutboundProtocol, Security, StreamSettings, Transport,
@@ -106,6 +108,81 @@ enum EncryptedMiss {
     Failed(String),
 }
 
+#[derive(Clone)]
+struct CachedEndpoint {
+    addrs: Vec<SocketAddr>,
+    expires_at: std::time::Instant,
+    epoch: u64,
+}
+
+const ENDPOINT_DNS_CACHE_MAX: usize = 256;
+const ENDPOINT_DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static ENDPOINT_DNS_CACHE: OnceLock<Mutex<HashMap<(String, u16), CachedEndpoint>>> = OnceLock::new();
+
+fn endpoint_cache() -> &'static Mutex<HashMap<(String, u16), CachedEndpoint>> {
+    ENDPOINT_DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(name: &str, port: u16) -> (String, u16) {
+    (name.to_ascii_lowercase(), port)
+}
+
+fn cached_endpoint_at(
+    name: &str,
+    port: u16,
+    now: std::time::Instant,
+) -> Option<Vec<SocketAddr>> {
+    let key = cache_key(name, port);
+    let epoch = crate::warm::network_epoch();
+    let mut cache = endpoint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cache.get(&key)?;
+    if now < entry.expires_at && entry.epoch == epoch {
+        Some(entry.addrs.clone())
+    } else {
+        cache.remove(&key);
+        None
+    }
+}
+
+fn store_endpoint_at(
+    name: &str,
+    port: u16,
+    addrs: Vec<SocketAddr>,
+    now: std::time::Instant,
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    let key = cache_key(name, port);
+    let epoch = crate::warm::network_epoch();
+    let mut cache = endpoint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= ENDPOINT_DNS_CACHE_MAX && !cache.contains_key(&key) {
+        cache.retain(|_, entry| now < entry.expires_at && entry.epoch == epoch);
+        if cache.len() >= ENDPOINT_DNS_CACHE_MAX {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+    }
+    cache.insert(
+        key,
+        CachedEndpoint {
+            addrs,
+            expires_at: now + ENDPOINT_DNS_CACHE_TTL,
+            epoch,
+        },
+    );
+}
+
 /// A domain's addresses: the system resolver first, encrypted DNS beside it.
 ///
 /// The system resolver is fast and, for most names, right. In Iran it is also
@@ -119,12 +196,17 @@ enum EncryptedMiss {
 /// query would otherwise cost its whole timeout before the second try). The
 /// first usable answer wins; the other is dropped.
 async fn resolve_domain(name: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
-    race_resolvers(
+    if let Some(addrs) = cached_endpoint_at(name, port, std::time::Instant::now()) {
+        return Ok(addrs);
+    }
+    let addrs = race_resolvers(
         name,
         system_lookup(name, port),
         encrypted_lookup(name, port),
     )
-    .await
+    .await?;
+    store_endpoint_at(name, port, addrs.clone(), std::time::Instant::now());
+    Ok(addrs)
 }
 
 /// Pick the first usable answer from two resolver futures.
@@ -257,7 +339,7 @@ fn endpoint_failure(name: &str, system: SystemMiss, encrypted: EncryptedMiss) ->
 const SYSTEM_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// How long the system resolver is on its own before encrypted DNS is asked
 /// beside it.
-const SYSTEM_HEAD_START: std::time::Duration = std::time::Duration::from_millis(400);
+const SYSTEM_HEAD_START: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// An answer no public proxy server has: Iran's filtering block page
 /// (10.10.34.34–36), the unspecified address and loopback, which filtering
@@ -815,7 +897,7 @@ pub(crate) async fn within_setup_deadline<T>(
         .unwrap_or_else(|_| {
             Err(
                 Failure::new(FailureKind::TlsTimeout, Stage::TlsStarted).with_detail(format!(
-                    "outbound handshake did not finish within {} s",
+                    "outbound setup (including resolution) did not finish within {} s",
                     OUTBOUND_SETUP_TIMEOUT.as_secs()
                 )),
             )
@@ -824,6 +906,9 @@ pub(crate) async fn within_setup_deadline<T>(
 
 /// Open a proxied connection to `destination` through `outbound`.
 pub async fn connect(outbound: &Outbound, destination: &Destination) -> Result<BoxStream, Failure> {
+    if let OutboundProtocol::Psiphon(psiphon) = &outbound.protocol {
+        return connect_psiphon(psiphon, destination).await;
+    }
     if let OutboundProtocol::Tor(tor) = &outbound.protocol {
         return connect_tor(tor, destination).await;
     }
@@ -836,16 +921,13 @@ pub async fn connect(outbound: &Outbound, destination: &Destination) -> Result<B
     })?;
 
     let t0 = std::time::Instant::now();
-    let addrs = resolve_endpoint(&address, port).await?;
-    within_setup_deadline(connect_resolved(
-        outbound,
-        destination,
-        address,
-        port,
-        addrs,
-        t0,
-        None,
-    ))
+    // Resolution counts against the same budget as the handshake. It used to
+    // sit outside it, so a hijacked or slow name could spend 8-23 s before the
+    // 30 s clock even started, and the UI saw a minute-long "connecting".
+    within_setup_deadline(async {
+        let addrs = resolve_endpoint(&address, port).await?;
+        connect_resolved(outbound, destination, address, port, addrs, t0, None).await
+    })
     .await
 }
 
@@ -857,6 +939,9 @@ pub async fn connect_with_resolver(
     destination: &Destination,
     resolver: &zero_dns::Resolver,
 ) -> Result<BoxStream, Failure> {
+    if let OutboundProtocol::Psiphon(psiphon) = &outbound.protocol {
+        return connect_psiphon(psiphon, destination).await;
+    }
     if let OutboundProtocol::Tor(tor) = &outbound.protocol {
         return connect_tor(tor, destination).await;
     }
@@ -867,31 +952,170 @@ pub async fn connect_with_resolver(
         Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
             .with_detail(format!("outbound {} has no endpoint", outbound.tag))
     })?;
-    let outbound = materialize_ech(outbound, resolver, &address.host_string()).await?;
     let t0 = std::time::Instant::now();
-    let addrs = resolver
-        .resolve_server(&address)
+    within_setup_deadline(async {
+        let outbound = materialize_ech(outbound, resolver, &address.host_string()).await?;
+        let addrs = resolver
+            .resolve_server(&address)
+            .await
+            .map_err(|error| {
+                Failure::new(FailureKind::DnsNoData, Stage::Resolving)
+                    .with_detail(error.to_string())
+            })?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect::<Vec<_>>();
+        if addrs.is_empty() {
+            return Err(Failure::new(FailureKind::DnsNoData, Stage::Resolving)
+                .with_detail(format!("no addresses for {}", address.host_string())));
+        }
+        connect_resolved(
+            &outbound,
+            destination,
+            address,
+            port,
+            addrs,
+            t0,
+            Some(resolver),
+        )
         .await
-        .map_err(|error| {
-            Failure::new(FailureKind::DnsNoData, Stage::Resolving).with_detail(error.to_string())
-        })?
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect::<Vec<_>>();
-    if addrs.is_empty() {
-        return Err(Failure::new(FailureKind::DnsNoData, Stage::Resolving)
-            .with_detail(format!("no addresses for {}", address.host_string())));
-    }
-    within_setup_deadline(connect_resolved(
-        &outbound,
-        destination,
-        address,
-        port,
-        addrs,
-        t0,
-        Some(resolver),
-    ))
+    })
     .await
+}
+
+/// The local ports Psiphon, Aether and the clients built on them use. Psiphon
+/// picks its SOCKS port at start-up unless configured, so there is no single
+/// number to hard-code; these are the defaults its desktop and Android
+/// wrappers write, plus Tor's, because Psiphon-over-Tor is a common chain.
+const PSIPHON_LOCAL_PORTS: &[u16] = &[
+    1080, 1081, 1082, 1083, 1085, 1086, 1088, 2080, 2081, 8080, 8081, 8888, 9050, 9150, 10808,
+    10809,
+];
+
+/// The listener a previous dial found, keyed by its address. Without this a
+/// link with no port would scan every candidate again for every connection;
+/// a found (port, HTTP?) pair is tried first and the rest only if it fails.
+static PSIPHON_LISTENERS: OnceLock<Mutex<HashMap<String, (u16, bool)>>> = OnceLock::new();
+
+/// One TCP destination through a local Psiphon/Aether listener.
+///
+/// The outbound is a finder, not a protocol: Psiphon and Aether run their own
+/// tunnel process and expose SOCKS5 (some builds also HTTP CONNECT) on
+/// loopback. This tries the configured port or the usual ones, speaks SOCKS5
+/// first and HTTP second, and remembers the pair that worked. UDP is refused
+/// because the listener carries TCP only, the same limit the reference clients
+/// have when chaining through Psiphon.
+async fn connect_psiphon(
+    config: &zero_config::PsiphonConfig,
+    destination: &Destination,
+) -> Result<BoxStream, Failure> {
+    if destination.network != zero_core::Network::Tcp {
+        return Err(Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
+            .with_detail("Psiphon/Aether carries TCP only"));
+    }
+    let credential = config
+        .auth
+        .as_ref()
+        .map(|auth| zero_protocol::socks::Credential {
+            username: auth.username.clone(),
+            password: auth.password.clone(),
+        });
+    let host = config.address.host_string();
+    let mut candidates: Vec<(u16, bool)> = Vec::new();
+    match config.port {
+        Some(port) => {
+            candidates.push((port, false));
+            candidates.push((port, true));
+        }
+        None => {
+            let cache = PSIPHON_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(found) = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&host)
+                .copied()
+            {
+                candidates.push(found);
+            }
+            for port in PSIPHON_LOCAL_PORTS {
+                for http in [false, true] {
+                    if !candidates.contains(&(*port, http)) {
+                        candidates.push((*port, http));
+                    }
+                }
+            }
+        }
+    }
+    let addrs = match &config.address {
+        Address::Ip(ip) => vec![SocketAddr::new(*ip, 0)],
+        Address::Domain(_) => match resolve_endpoint(&config.address, 0).await {
+            Ok(addrs) if !addrs.is_empty() => addrs,
+            _ => {
+                return Err(Failure::new(FailureKind::DnsNoData, Stage::Resolving)
+                    .with_detail("Psiphon listener address did not resolve"))
+            }
+        },
+    };
+    let mut last_error = String::new();
+    for (port, http) in candidates {
+        for base in &addrs {
+            let target = SocketAddr::new(base.ip(), port);
+            let stream = match tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                zero_core::platform::connect_protected(target),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    last_error = format!("{target}: {error}");
+                    continue;
+                }
+                Err(_) => {
+                    last_error = format!("{target}: connect timed out");
+                    continue;
+                }
+            };
+            let tunnel = if http {
+                Box::pin(tokio::time::timeout(
+                    std::time::Duration::from_millis(1500),
+                    zero_protocol::socks::connect_http(stream, credential.as_ref(), destination),
+                ))
+                .await
+            } else {
+                Box::pin(tokio::time::timeout(
+                    std::time::Duration::from_millis(1500),
+                    zero_protocol::socks::connect_socks5(stream, credential.as_ref(), destination),
+                ))
+                .await
+            };
+            let tunnel = match tunnel {
+                Ok(result) => result,
+                Err(_) => {
+                    last_error = format!("{target}: proxy handshake timed out");
+                    continue;
+                }
+            };
+            match tunnel {
+                Ok(stream) => {
+                    let cache = PSIPHON_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()));
+                    cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(host.clone(), (port, http));
+                    tracing::info!(%target, http, "Psiphon/Aether listener found");
+                    return Ok(boxed(stream));
+                }
+                Err(error) => last_error = format!("{target}: {error}"),
+            }
+        }
+    }
+    Err(
+        Failure::new(FailureKind::TcpUnreachable, Stage::SocketConnected).with_detail(format!(
+            "no Psiphon/Aether listener answered on {} ({last_error})",
+            config.address.host_string()
+        )),
+    )
 }
 
 /// Open a stream through the embedded Tor client.
@@ -930,11 +1154,19 @@ async fn connect_tor(
 pub fn wireguard_stack_params(
     wireguard: &zero_config::AmneziaWireguardConfig,
 ) -> zero_protocol::wg_stack::WgStackParams {
-    use zero_protocol::amnezia::{AmneziaParams, HeaderRange, RangeU16};
+    use zero_protocol::amnezia::{AmneziaParams, CpsChain, HeaderRange, RangeU16};
     let range = |r: zero_config::AmneziaHeaderRange| HeaderRange {
         min: r.min,
         max: r.max,
     };
+    let cps = CpsChain::from_raw([
+        wireguard.cps[0].as_deref(),
+        wireguard.cps[1].as_deref(),
+        wireguard.cps[2].as_deref(),
+        wireguard.cps[3].as_deref(),
+        wireguard.cps[4].as_deref(),
+    ])
+    .unwrap_or_default();
     zero_protocol::wg_stack::WgStackParams {
         private_key: wireguard.private_key,
         peer_public_key: wireguard.peer_public_key,
@@ -956,6 +1188,7 @@ pub fn wireguard_stack_params(
             cookie_header: range(wireguard.h3),
             transport_header: range(wireguard.h4),
         },
+        cps,
         reserved: wireguard.reserved,
         // Names are resolved inside the tunnel (Cloudflare's resolver, which
         // WARP and most WireGuard exits reach), never on the local network.
@@ -967,6 +1200,28 @@ pub fn wireguard_stack_params(
                 .expect("a literal address")
         },
     }
+}
+
+/// Classify a QUIC-carrier error the way the rest of the stack does.
+///
+/// These transports used to flatten every failure to `ProtocolRejected`, so a
+/// blocked UDP path was recorded as "the server refused the protocol": the
+/// balancer never de-prioritised the dead server, and the planner climbed TLS
+/// evasion rungs for a path whose handshake never completed.
+fn quic_failure(error: String) -> Failure {
+    let lower = error.to_ascii_lowercase();
+    let kind = if lower.contains("timed out") || lower.contains("timeout") {
+        FailureKind::QuicHandshakeTimeout
+    } else if lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("certificateverify")
+    {
+        FailureKind::TlsCertificateFailure
+    } else {
+        FailureKind::QuicTransportError
+    };
+    Failure::new(kind, Stage::TlsStarted).with_detail(error)
 }
 
 async fn connect_resolved(
@@ -1030,9 +1285,7 @@ async fn connect_resolved(
             destination,
         )
         .await
-        .map_err(|error| {
-            Failure::new(FailureKind::ProtocolRejected, Stage::RequestSent).with_detail(error)
-        });
+        .map_err(quic_failure);
     }
     if let OutboundProtocol::Tuic(tuic) = &outbound.protocol {
         let fallback_host = address.host_string();
@@ -1052,9 +1305,7 @@ async fn connect_resolved(
             destination,
         )
         .await
-        .map_err(|error| {
-            Failure::new(FailureKind::ProtocolRejected, Stage::RequestSent).with_detail(error)
-        });
+        .map_err(quic_failure);
     }
     if let OutboundProtocol::Juicity(juicity) = &outbound.protocol {
         let fallback_host = address.host_string();
@@ -1076,9 +1327,7 @@ async fn connect_resolved(
             destination,
         ))
         .await
-        .map_err(|error| {
-            Failure::new(FailureKind::ProtocolRejected, Stage::RequestSent).with_detail(error)
-        });
+        .map_err(quic_failure);
     }
     if matches!(
         &outbound.stream.transport,
@@ -1846,6 +2095,11 @@ async fn secure(
             )
             .with_fingerprint_name(match &reality.fingerprint {
                 zero_config::Fingerprint::Named(name) => Some(name.to_string()),
+                // These name a per-process draw; the handshake resolves the
+                // draw and wears that shape. Passing nothing here left every
+                // install on the same Chrome hello.
+                zero_config::Fingerprint::Random => Some("random".to_string()),
+                zero_config::Fingerprint::Randomized => Some("randomized".to_string()),
                 _ => None,
             })
             .with_hello_version(hello_version);
@@ -2897,6 +3151,7 @@ fn protocol_header(outbound: &Outbound, destination: &Destination) -> Result<Vec
         OutboundProtocol::Vmess(_) => Ok(Vec::new()),
         OutboundProtocol::AnyTls(_) => Ok(Vec::new()),
         OutboundProtocol::Socks(_) => Ok(Vec::new()),
+        OutboundProtocol::Psiphon(_) => Ok(Vec::new()),
         OutboundProtocol::Tor(_) => Ok(Vec::new()),
         OutboundProtocol::MasterDns(_) => Ok(Vec::new()),
         OutboundProtocol::Tide(_) => Ok(Vec::new()),
@@ -3020,7 +3275,7 @@ pub async fn connect_direct(
 }
 
 /// The last steps of a direct connection, once the destination's addresses
-/// are known: drop the ones Freedom's `finalRules` forbid, dial what is left,
+/// are known: drop the ones Freedom's `firewall` forbids, dial what is left,
 /// and send the PROXY protocol header when the outbound asks for one.
 async fn dial_direct(
     addrs: Vec<SocketAddr>,
@@ -3028,6 +3283,16 @@ async fn dial_direct(
     stream: &StreamSettings,
 ) -> Result<BoxStream, Failure> {
     let policy = stream.direct.as_deref();
+    // A firewall reply is delivered as the connection's own bytes: the
+    // inbound relay copies them to the client, then sees EOF. Xray answers a
+    // blocked probe with a bodiless 403 this way.
+    if let Some(reply) = policy.and_then(|policy| policy.blocked_reply(destination.network, &addrs))
+    {
+        return Ok(boxed(FirewallReplyStream {
+            bytes: reply,
+            sent: 0,
+        }));
+    }
     let addrs = match policy {
         Some(policy) => allowed_by_final_rules(policy, destination.network, addrs).await?,
         None => addrs,
@@ -3119,7 +3384,47 @@ pub fn redirected(
     }
 }
 
-/// The addresses of `addrs` the policy's `finalRules` let through. A
+/// A blocked connection's reply: reads yield the configured bytes once, then
+/// EOF, and writes are discarded. It is a connection-shaped carrier rather
+/// than a bare error so the client receives the reply the rule configured.
+struct FirewallReplyStream {
+    bytes: Arc<[u8]>,
+    sent: usize,
+}
+
+impl AsyncRead for FirewallReplyStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let remaining = &self.bytes[self.sent..];
+        let take = remaining.len().min(output.remaining());
+        output.put_slice(&remaining[..take]);
+        self.sent += take;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for FirewallReplyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(input.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The addresses of `addrs` the policy's `firewall` lets through. A
 /// connection with none left is held for the rule's block delay and then
 /// refused; the delay is random in its range so the time says nothing about
 /// which rule fired.
@@ -3465,6 +3770,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(a, vec![sa("1.2.3.4:443")]);
+    }
+
+    #[tokio::test]
+    async fn endpoint_dns_cache_hits_expires_and_invalidates_on_network_change() {
+        let host = "cache-test-unique.invalid";
+        let now = std::time::Instant::now();
+        let expected = vec![sa("198.51.100.42:443")];
+        store_endpoint_at(host, 443, expected.clone(), now);
+
+        // Cache hit before TTL expiry and same epoch, even via resolve_domain.
+        assert_eq!(cached_endpoint_at(host, 443, now), Some(expected.clone()));
+        let resolved = resolve_domain(host, 443).await.unwrap();
+        assert_eq!(resolved, expected);
+
+        // TTL expiry forces refresh.
+        assert_eq!(
+            cached_endpoint_at(host, 443, now + ENDPOINT_DNS_CACHE_TTL),
+            None
+        );
+
+        // Re-seed and bump network epoch -> immediately invalidated.
+        let now2 = std::time::Instant::now();
+        store_endpoint_at(host, 443, expected.clone(), now2);
+        assert_eq!(cached_endpoint_at(host, 443, now2), Some(expected));
+        crate::warm::network_changed();
+        assert_eq!(cached_endpoint_at(host, 443, now2), None);
     }
 
     #[test]

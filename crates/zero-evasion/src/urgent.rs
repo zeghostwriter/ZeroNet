@@ -51,10 +51,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// version; the urgent-byte streams set [`RecordVersion::odd`] on the copy
 /// they send themselves, so the one part they hand the kernel by hand is cut
 /// exactly like the rest the record stream would have written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RecordVersion {
     /// 0x0304: a handshake record version no filter that parses by header
     /// expects (the TLS 1.3 version belongs in `supported_versions`).
+    #[default]
     Default,
     /// 0x0301, the ordinary version, for a stream that must not change it.
     Odd,
@@ -66,12 +67,6 @@ impl RecordVersion {
             Self::Default => [0x03, 0x04],
             Self::Odd => [0x03, 0x01],
         }
-    }
-}
-
-impl Default for RecordVersion {
-    fn default() -> Self {
-        Self::Default
     }
 }
 

@@ -697,9 +697,9 @@ impl IranPreset {
             }
         }
 
-        // Tier 2 — domestic names, resolved directly. `expectIPs` rejects an
-        // answer outside Iran, which is what a poisoned or hijacked response
-        // to a domestic name looks like.
+        // Tier 2 — domestic names, resolved directly. No `expectIPs` here:
+        // `geoip:ir` needs a loaded geo database, and the DNS crate has none,
+        // so emitting it rejected every answer the domestic resolver gave.
         let custom_local = self
             .custom_local_dns
             .as_deref()
@@ -709,7 +709,14 @@ impl IranPreset {
         servers.push(json!({
             "address": custom_local.unwrap_or(self.local_dns.server()),
             "domains": IRAN_DIRECT_DOMAINS,
-            "expectIPs": ["geoip:ir"],
+            // The block page Iran's resolver returns for a filtered name.
+            // `expectIPs: ["geoip:ir"]` could not be evaluated without a geo
+            // database and rejected every answer; these are the poison
+            // addresses, which is the part of that check that matters.
+            "unexpectIPs": [
+                "10.10.34.0/24",
+                "2001:4188:2:600:10:10:34:0/120",
+            ],
             "tag": LOCAL_TAG,
         }));
 

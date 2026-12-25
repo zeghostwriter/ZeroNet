@@ -100,6 +100,10 @@ impl TrafficStrip {
         self.samples.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
     /// Add one live sample. A sample that arrives while frozen unfreezes the
     /// strip: new data outranks the keepsake.
     pub fn push(&mut self, sample: Sample) {
@@ -304,9 +308,7 @@ impl TrafficStrip {
         if !column.has_sample {
             return None;
         }
-        if self.samples.get(column.first).is_none() {
-            return None;
-        }
+        self.samples.get(column.first)?;
         let seconds = age_of_column.as_secs();
         Some(format!(
             "{seconds}s ago  in {}  out {}  peak",

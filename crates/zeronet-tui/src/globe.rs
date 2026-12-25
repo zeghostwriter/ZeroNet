@@ -788,7 +788,10 @@ mod tests {
         assert_eq!(home_from_locale(earth, Some("fa_IR.UTF-8")), IRAN_CENTRE);
         assert_eq!(home_from_locale(earth, None), IRAN_CENTRE);
         assert_eq!(home_from_locale(earth, Some("C")), IRAN_CENTRE);
-        assert_eq!(home_from_locale(earth, Some("garbage_QQ.UTF-8")), IRAN_CENTRE);
+        assert_eq!(
+            home_from_locale(earth, Some("garbage_QQ.UTF-8")),
+            IRAN_CENTRE
+        );
         let de = home_from_locale(earth, Some("de_DE.UTF-8@euro"));
         assert_eq!(Some(de), earth.country("DE"));
     }
@@ -833,7 +836,10 @@ mod tests {
         );
         let start = lat_lon_of(route.at(0.0));
         let end = lat_lon_of(route.at(1.0));
-        assert!((start.lat - IRAN_CENTRE.lat).abs() < 0.01 && (start.lon - IRAN_CENTRE.lon).abs() < 0.01);
+        assert!(
+            (start.lat - IRAN_CENTRE.lat).abs() < 0.01
+                && (start.lon - IRAN_CENTRE.lon).abs() < 0.01
+        );
         assert!((end.lat - 52.5).abs() < 0.01 && (end.lon - 13.4).abs() < 0.01);
         let mid = route.at(0.5);
         assert!(

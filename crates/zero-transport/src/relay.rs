@@ -2,6 +2,7 @@
 //! transport running in a background task.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -137,6 +138,56 @@ pub(crate) async fn bridge_quic_stream(
             .map_err(|error| error.to_string())
     };
     drive_both(label, uplink, downlink).await;
+}
+
+/// How long a QUIC handshake gets before the next candidate is tried.
+///
+/// This is a handshake budget, not the connection's idle timeout. Without it a
+/// dead UDP path (the normal case for QUIC to a foreign server from a filtered
+/// network) made every dial sit out quinn's 60 s idle timer, and the outer
+/// 30 s setup deadline then reported the whole attempt as a TLS timeout.
+pub(crate) const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connect to the first address that completes a QUIC handshake.
+///
+/// Addresses of the other family are skipped: an endpoint bound to IPv4 cannot
+/// dial an IPv6 peer, and trying it only burns a slot in the candidate list.
+pub(crate) async fn connect_quic_endpoint(
+    endpoint: &h3_quinn::quinn::Endpoint,
+    addrs: &[SocketAddr],
+    server_name: &str,
+    label: &str,
+) -> Result<h3_quinn::quinn::Connection, String> {
+    let local_v6 = endpoint.local_addr().ok().map(|address| address.is_ipv6());
+    let mut last_error = None;
+    for address in addrs {
+        if local_v6.is_some_and(|v6| v6 != address.is_ipv6()) {
+            last_error = Some(format!(
+                "{} is a different address family from the endpoint's socket",
+                address
+            ));
+            continue;
+        }
+        match endpoint.connect(*address, server_name) {
+            Ok(connecting) => {
+                match tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, connecting).await {
+                    Ok(Ok(connection)) => return Ok(connection),
+                    Ok(Err(error)) => last_error = Some(error.to_string()),
+                    Err(_) => {
+                        last_error = Some(format!(
+                            "handshake timed out after {} ms",
+                            QUIC_HANDSHAKE_TIMEOUT.as_millis()
+                        ))
+                    }
+                }
+            }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    Err(format!(
+        "{label} connect failed: {}",
+        last_error.unwrap_or_else(|| "no candidate succeeded".into())
+    ))
 }
 
 /// Build a QUIC client endpoint on a socket the host has already been allowed

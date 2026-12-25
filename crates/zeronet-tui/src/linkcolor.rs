@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn the_coloured_spans_reproduce_the_link_exactly() {
         for uri in [
-            "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=reality&sni=a.b&fp=chrome&sid=ab12#\u{1F1E9}\u{1F1EA} Frankfurt",
+            "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=reality&sni=a.b&fp=chrome&sid=ab12#\u{1F1E9}\u{1F1EA} Frankfurt",
             "trojan://secret@example.com:8443?security=tls&sni=e.com#Node",
             "vmess://eyJhIjoiYiJ9",
             "ss://YWVzOnB3@[2001:db8::1]:8388#v6",

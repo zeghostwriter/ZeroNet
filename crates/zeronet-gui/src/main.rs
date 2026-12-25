@@ -16,6 +16,7 @@
 
 mod globe;
 mod screens;
+mod security;
 mod theme;
 mod widgets;
 
@@ -26,7 +27,6 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Key, Margin, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
 };
-use egui::epaint::TextShape;
 
 use zeronet_tui::daemon::{
     validate_profile, ConnectionStatus, DaemonStats, EngineOptions, ZeroNetDaemon,
@@ -60,7 +60,9 @@ impl Tab {
 
 pub enum Probe {
     Listener { address: String, reachable: bool },
+    Http { reachable: bool },
     Exit(Result<zeronet_tui::ping::ExitProbe, String>),
+    Leak(zero_vpn::leak::LeakReport),
 }
 
 /// Everything that moves, in one place, stepped once per frame.
@@ -73,10 +75,6 @@ pub struct Anim {
     pub ripple: f32,
     pub ripple_on: bool,
     pub spin: f32,
-    /// The rail's selection, as an index that glides between rows.
-    pub rail_marker: Smooth,
-    pub rail_hover: [Smooth; 5],
-    pub rail_select: [Smooth; 5],
 }
 
 impl Anim {
@@ -90,9 +88,6 @@ impl Anim {
             ripple: 2.0,
             ripple_on: false,
             spin: 0.0,
-            rail_marker: Smooth::new(0.0, 0.18),
-            rail_hover: [Smooth::new(0.0, 0.10); 5],
-            rail_select: [Smooth::new(0.0, 0.16); 5],
         }
     }
 }
@@ -103,6 +98,13 @@ pub struct Capture {
     pub path: std::path::PathBuf,
     pub settle_ms: u128,
     pub requested: bool,
+    /// The logical size the capture is meant to show. The window asks for it
+    /// again once it is open, because a Wayland compositor is free to ignore
+    /// `with_inner_size` and did: a run asking for 1440x900 produced a
+    /// 1400x875 window. The frame is then checked against this size before it
+    /// is written, so a capture cannot be filed under a size it never drew.
+    pub size: (f32, f32),
+    pub resized: bool,
 }
 
 /// How the window was asked to open. Defaults are what a user gets.
@@ -111,7 +113,6 @@ pub struct Launch {
     pub size: (f32, f32),
     pub mode: Mode,
     pub tab: Tab,
-    pub calibrate: bool,
     pub route: String,
     pub capture: Option<std::path::PathBuf>,
     pub settle_ms: u128,
@@ -119,6 +120,14 @@ pub struct Launch {
     /// by anyone scripting the app; the control behaves exactly as if the
     /// globe had been clicked.
     pub connect: bool,
+    /// Draw the first-launch card even in a capture run.
+    pub onboarding: bool,
+    /// Draw the idle lock even in a capture run.
+    pub locked: bool,
+    /// Open the instrument test card on start, for a screenshot of it.
+    pub calibrate: bool,
+    /// Load a temporary database seeded with synthetic RFC 5737 demo profiles.
+    pub demo: bool,
 }
 
 impl Default for Launch {
@@ -127,11 +136,14 @@ impl Default for Launch {
             size: (1440.0, 900.0),
             mode: Mode::Dark,
             tab: Tab::Dashboard,
-            calibrate: false,
             route: String::new(),
             capture: None,
             settle_ms: 900,
             connect: false,
+            onboarding: false,
+            locked: false,
+            calibrate: false,
+            demo: false,
         }
     }
 }
@@ -163,13 +175,23 @@ pub struct Gui {
     pub probe_tx: tokio::sync::mpsc::UnboundedSender<Probe>,
     pub probe_rx: tokio::sync::mpsc::UnboundedReceiver<Probe>,
     pub exit_in_flight: bool,
+    pub http_bound: Option<bool>,
 
     pub exit_ip: Option<String>,
     pub first_byte_ms: Option<f64>,
+    /// The last leak test, and whether one is running. `None` means nothing
+    /// was measured, which the panel draws as "not checked", never as green.
+    pub leak: Option<zero_vpn::leak::LeakReport>,
+    pub leak_in_flight: bool,
 
     // ---- presentation -----------------------------------------------------
     pub mode: Mode,
     pub tokens: Tokens,
+    pub brand: Option<egui::TextureHandle>,
+    /// Clicks on the sidebar mark, and the test card its fifth click opens.
+    pub title_clicks: u32,
+    pub calibration: bool,
+    pub calibration_opened: f32,
     pub reduced: bool,
     pub style: globe::Style,
     pub compact: bool,
@@ -186,14 +208,17 @@ pub struct Gui {
     pub country: String,
     pub declared: Option<(f32, f32)>,
     pub country_known: bool,
-    pub title_clicks: u32,
-    pub title_jolt_until: f32,
-    pub calibration: bool,
-    pub calibration_opened: f32,
     pub reveal_until: f32,
     pub search: String,
     pub last_phase: Phase,
     pub capture: Option<Capture>,
+
+    // ---- desktop security ------------------------------------------------
+    pub lock: security::LockUi,
+    pub onboarding: bool,
+    pub onboarding_step: u8,
+    pub split: zero_vpn::SplitTunnel,
+    pub trusted: Vec<String>,
 }
 
 impl Gui {
@@ -207,9 +232,15 @@ impl Gui {
             .expect("a tokio runtime");
         let _guard = runtime.enter();
 
-        let db = Database::open_default()
-            .or_else(|_| Database::open_temporary("zeronet-gui"))
-            .expect("a database");
+        let db = if launch.demo {
+            let demo_db = Database::open_temporary("zeronet-gui-demo").expect("a demo database");
+            seed_demo_profiles(&demo_db);
+            demo_db
+        } else {
+            Database::open_default()
+                .or_else(|_| Database::open_temporary("zeronet-gui"))
+                .expect("a database")
+        };
         let settings = db.load_settings();
         let configs = db.get_configs().unwrap_or_default();
         let selected = configs
@@ -221,9 +252,43 @@ impl Gui {
         let status_rx = daemon.status_receiver();
         let stats = status_rx.borrow().clone();
 
+        // Desktop security state that the shared database already holds.
+        let split = zero_vpn::SplitTunnel::new(
+            zero_vpn::split::SplitMode::parse(&settings.split_tunnel_mode),
+            parse_json_list(&settings.split_tunnel_apps),
+        );
+        let trusted = parse_json_list(&settings.trusted_networks);
+        let onboarding =
+            launch.onboarding || (!settings.onboarding_done && launch.capture.is_none());
+        let capturing = launch.capture.is_some();
+        let wants_auto_connect = settings.auto_connect;
+        let onboarding_done = settings.onboarding_done;
+
         let (probe_tx, probe_rx) = tokio::sync::mpsc::unbounded_channel();
         let now = Instant::now();
         let ledger = Ledger::build(&Claim::default(), &Observed::default(), now);
+        let brand = {
+            let icon = app_icon();
+            if icon.width > 0 {
+                let mut rgba = icon.rgba.clone();
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    let mv = px[0].max(px[1]).max(px[2]);
+                    if 22 > mv {
+                        px[3] = (mv as u16 * 12).min(255) as u8;
+                    }
+                }
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &rgba,
+                );
+                Some(
+                    cc.egui_ctx
+                        .load_texture("zeronet-brand", image, egui::TextureOptions::LINEAR),
+                )
+            } else {
+                None
+            }
+        };
 
         let mut gui = Self {
             runtime,
@@ -248,10 +313,17 @@ impl Gui {
             probe_tx,
             probe_rx,
             exit_in_flight: false,
+            http_bound: None,
             exit_ip: None,
             first_byte_ms: None,
+            leak: None,
+            leak_in_flight: false,
             mode: launch.mode,
             tokens,
+            brand,
+            title_clicks: 0,
+            calibration: launch.calibrate,
+            calibration_opened: 0.0,
             reduced: false,
             style: globe::Style::Wireframe,
             compact: false,
@@ -268,10 +340,6 @@ impl Gui {
             country: launch.route.clone(),
             declared: globe::GlobeData::load().country(&launch.route),
             country_known: true,
-            title_clicks: 0,
-            title_jolt_until: 0.0,
-            calibration: launch.calibrate,
-            calibration_opened: 0.0,
             reveal_until: 0.0,
             search: String::new(),
             last_phase: Phase::Idle,
@@ -279,10 +347,25 @@ impl Gui {
                 path,
                 settle_ms: launch.settle_ms,
                 requested: false,
+                size: launch.size,
+                resized: false,
             }),
+            lock: security::LockUi::default(),
+            onboarding,
+            onboarding_step: 0,
+            split,
+            trusted,
         };
         gui.rebuild_ledger(now);
+        if launch.locked {
+            gui.lock.locked = true;
+        }
         if launch.connect {
+            gui.connect();
+        } else if wants_auto_connect && onboarding_done && !capturing && gui.profile().is_some() {
+            // Auto-connect is a saved preference, never a surprise on a machine
+            // with no profile. Trusted networks are consulted by the engine's
+            // own policy; this window only reads the list.
             gui.connect();
         }
         gui
@@ -325,8 +408,12 @@ impl Gui {
                 );
             }
             Err(reason) => {
-                self.machine
-                    .apply(Event::ParseFailed { reason: reason.clone() }, now);
+                self.machine.apply(
+                    Event::ParseFailed {
+                        reason: reason.clone(),
+                    },
+                    now,
+                );
                 self.notice(reason, false);
                 return;
             }
@@ -444,16 +531,16 @@ impl Gui {
                                 self.machine
                                     .apply(Event::ListenerTimeout { address, waited }, now);
                             }
-                            Phase::Listening | Phase::Carrying
-                                if self.probe_failures >= 2 =>
-                            {
-                                self.machine
-                                    .apply(Event::ListenerLost { address }, now);
+                            Phase::Listening | Phase::Carrying if self.probe_failures >= 2 => {
+                                self.machine.apply(Event::ListenerLost { address }, now);
                             }
                             _ => {}
                         }
                     }
                     self.rebuild_ledger(now);
+                }
+                Probe::Http { reachable } => {
+                    self.http_bound = Some(reachable);
                 }
                 Probe::Exit(result) => {
                     self.exit_in_flight = false;
@@ -496,11 +583,24 @@ impl Gui {
                         }
                     }
                 }
+                Probe::Leak(report) => {
+                    self.leak_in_flight = false;
+                    let overall = report.overall();
+                    let measured = report.measured();
+                    self.notice(
+                        format!(
+                            "Leak test: {} ({} of 3 rows measured).",
+                            overall.label(),
+                            measured
+                        ),
+                        overall != zero_vpn::leak::Verdict::Fail,
+                    );
+                    self.leak = Some(report);
+                }
             }
         }
 
-        if self.machine.should_probe_listener() && !self.probe_in_flight && now >= self.next_probe
-        {
+        if self.machine.should_probe_listener() && !self.probe_in_flight && now >= self.next_probe {
             self.begin_probe(now);
         }
 
@@ -522,6 +622,7 @@ impl Gui {
         self.probe_in_flight = true;
         self.next_probe = now + Duration::from_secs(1);
         let port = self.settings.socks_port;
+        let http_port = self.settings.http_port;
         let address = format!("127.0.0.1:{port}");
         let tx = self.probe_tx.clone();
         self.runtime.spawn(async move {
@@ -533,6 +634,17 @@ impl Gui {
             .map(|result| result.is_ok())
             .unwrap_or(false);
             let _ = tx.send(Probe::Listener { address, reachable });
+        });
+        let tx = self.probe_tx.clone();
+        self.runtime.spawn(async move {
+            let reachable = tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::net::TcpStream::connect(("127.0.0.1", http_port)),
+            )
+            .await
+            .map(|result| result.is_ok())
+            .unwrap_or(false);
+            let _ = tx.send(Probe::Http { reachable });
         });
     }
 
@@ -546,6 +658,35 @@ impl Gui {
         self.runtime.spawn(async move {
             let result = zeronet_tui::ping::exit_ip(port).await;
             let _ = tx.send(Probe::Exit(result));
+        });
+    }
+
+    /// Run the four leak probes on a worker thread: they are blocking sockets
+    /// with real timeouts, and the window must keep drawing while one waits.
+    pub fn run_leak_test(&mut self) {
+        if self.leak_in_flight {
+            return;
+        }
+        self.leak_in_flight = true;
+        let port = self.settings.socks_port;
+        let tx = self.probe_tx.clone();
+        self.runtime.spawn(async move {
+            let observation = tokio::task::spawn_blocking(move || {
+                zero_vpn::probe::observe(port, zero_vpn::probe::Timeouts::default())
+            })
+            .await
+            .unwrap_or_else(|error| {
+                // A panicked probe measured nothing, and the report must say
+                // that rather than borrow the last run's answer.
+                let reason = format!("the probe task stopped: {error}");
+                zero_vpn::leak::ExitObservation {
+                    tunneled: Some(Err(reason.clone())),
+                    direct: Some(Err(reason.clone())),
+                    ipv6_tunneled: Some(Err(reason.clone())),
+                    ipv6_direct: Some(Err(reason)),
+                }
+            });
+            let _ = tx.send(Probe::Leak(zero_vpn::leak::evaluate(&observation)));
         });
     }
 
@@ -731,10 +872,48 @@ impl Gui {
     /// so an occluded window still produces a true frame.
     fn maybe_capture(&mut self, ctx: &egui::Context) {
         if let Some(capture) = self.capture.as_mut() {
+            // Ask for the size the capture is named after, once, after the
+            // first frame. A compositor may still refuse; the frame is checked
+            // below, so the file's name cannot lie about what it holds.
+            if !capture.resized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                    capture.size.0,
+                    capture.size.1,
+                )));
+                capture.resized = true;
+            }
             if !capture.requested && self.started.elapsed().as_millis() >= capture.settle_ms {
                 capture.requested = true;
                 let path = capture.path.clone();
+                let want = capture.size;
+                let scale = ctx.pixels_per_point();
                 ctx.request_screenshot(move |image| {
+                    let drawn = (image.size[0] as f32 / scale, image.size[1] as f32 / scale);
+                    // A resize request can be refused: a Wayland compositor is
+                    // free to ignore both the builder size and the command, and
+                    // this one does. So the frame is checked against the size
+                    // the file is named after and refused when they differ,
+                    // which is the only way a capture cannot be filed under a
+                    // size it never drew.
+                    let matches =
+                        (drawn.0 - want.0).abs() <= 1.5 && (drawn.1 - want.1).abs() <= 1.5;
+                    if !matches {
+                        eprintln!(
+                            "capture: asked for {}x{} but drew {:.0}x{:.0} logical; not writing {}",
+                            want.0,
+                            want.1,
+                            drawn.0,
+                            drawn.1,
+                            path.display()
+                        );
+                        std::process::exit(3);
+                    }
+                    eprintln!(
+                        "capture: drew {:.0}x{:.0} logical at {scale}x for {}",
+                        drawn.0,
+                        drawn.1,
+                        path.display()
+                    );
                     write_ppm(&path, &image);
                     std::process::exit(0);
                 });
@@ -742,16 +921,12 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
+}
 
-    fn title_click(&mut self) {
-        self.title_clicks += 1;
-        self.title_jolt_until = self.clock + 0.9;
-        self.calibration_opened = self.clock;
-        if self.title_clicks >= 5 {
-            self.title_clicks = 0;
-            self.calibration = true;
-        }
-    }
+/// A JSON array of strings stored in a settings field. A hand-edited or
+/// empty value is an empty list, never a panic.
+pub fn parse_json_list(text: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
 }
 
 pub fn country_code(text: &str) -> Option<String> {
@@ -767,9 +942,7 @@ fn midpoint(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     let va = globe::unit(a.0, a.1);
     let vb = globe::unit(b.0, b.1);
     let mut v = [va[0] + vb[0], va[1] + vb[1], va[2] + vb[2]];
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-        .sqrt()
-        .max(1.0e-6);
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1.0e-6);
     v = [v[0] / len, v[1] / len, v[2] / len];
     globe::lat_lon_of(v)
 }
@@ -860,7 +1033,8 @@ pub fn display_name(text: &str) -> String {
             continue;
         }
         let code = c as u32;
-        let pictograph = matches!(code, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F | 0x200D | 0x2B00..=0x2BFF);
+        let pictograph =
+            matches!(code, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F | 0x200D | 0x2B00..=0x2BFF);
         if !pictograph {
             out.push(c);
         }
@@ -872,7 +1046,8 @@ pub fn display_name(text: &str) -> String {
 /// True when a string contains Arabic-script letters, which this build draws
 /// without joining or right-to-left ordering.
 pub fn has_arabic(text: &str) -> bool {
-    text.chars().any(|c| matches!(c as u32, 0x0600..=0x06FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
+    text.chars()
+        .any(|c| matches!(c as u32, 0x0600..=0x06FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
 }
 
 pub fn truncate(text: &str, limit: usize) -> String {
@@ -943,11 +1118,30 @@ impl eframe::App for Gui {
 
         self.poll();
         self.animate();
+        if self.calibration && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.calibration = false;
+        }
 
-        // The calibration card takes the whole window: no panel underneath can
+        // The instrument test card covers the window: no screen underneath can
         // take a click while it is up.
         if self.calibration {
             self.calibration_card(&ctx);
+            self.maybe_capture(&ctx);
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return;
+        }
+
+        // Idle locking covers the first launch card too: after the idle time
+        // the PIN is the only way forward.
+        self.tick_lock(&ctx);
+        if self.onboarding {
+            self.onboarding_card(&ctx);
+            self.maybe_capture(&ctx);
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return;
+        }
+        if self.lock.locked {
+            self.lock_card(&ctx);
             self.maybe_capture(&ctx);
             ctx.request_repaint_after(Duration::from_millis(33));
             return;
@@ -969,35 +1163,79 @@ impl eframe::App for Gui {
             }
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.calibration = false;
+            if self.calibration {
+                self.calibration = false;
+            } else {
+                self.notice = None;
+            }
         }
 
-        self.chrome(root);
-        self.rail(root);
-        self.recorder(root);
+        self.sidebar(root);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(self.tokens.bg)
-                    .inner_margin(Margin::symmetric(18, 14)),
+                    .inner_margin(Margin::symmetric(20, 16)),
             )
-            .show(root, |ui| match self.tab {
-                Tab::Dashboard => self.dashboard(ui),
-                Tab::Profiles => self.profiles(ui),
-                Tab::Ledger => self.ledger_screen(ui),
-                Tab::Diagnostics => self.diagnostics_screen(ui),
-                Tab::Settings => self.settings_screen(ui),
+            .show(root, |ui| {
+                let notice = self.notice.clone();
+                if let Some((text, good)) = notice {
+                    // A notice is what this window did, not what it measured:
+                    // it takes the accent, never the measured-fact green.
+                    let edge = if good {
+                        self.tokens.accent
+                    } else {
+                        self.tokens.err
+                    };
+                    egui::Frame::new()
+                        .fill(self.tokens.surface)
+                        .stroke(Stroke::new(1.0, alpha(edge, 0.65)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, edge);
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .font(theme::display(12.5))
+                                            .color(self.tokens.text),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if crate::widgets::ghost(ui, &self.tokens, "Dismiss")
+                                            .clicked()
+                                        {
+                                            self.notice = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(12.0);
+                }
+                match self.tab {
+                    Tab::Dashboard => self.dashboard(ui),
+                    Tab::Profiles => self.profiles(ui),
+                    Tab::Ledger => self.ledger_screen(ui),
+                    Tab::Diagnostics => self.diagnostics_screen(ui),
+                    Tab::Settings => self.settings_screen(ui),
+                }
             });
-
-        self.calibration_card(&ctx);
 
         self.maybe_capture(&ctx);
 
         let live = self.machine.phase().is_live();
         let interval = if self.reduced {
             250
-        } else if live || self.anim.orbit.get() > 0.02 || self.title_jolt_until > self.clock {
+        } else if live || self.anim.orbit.get() > 0.02 {
             16
         } else {
             33
@@ -1007,691 +1245,291 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
-    fn chrome(&mut self, root: &mut egui::Ui) {
+    fn sidebar(&mut self, root: &mut egui::Ui) {
         let tokens = self.tokens;
         let phase = self.machine.phase();
         let tint = self.anim.tint.get();
-        let clock = self.clock;
-        let jolt = ((self.title_jolt_until - clock) / 0.9).clamp(0.0, 1.0);
-        let clicks = self.title_clicks;
-        let mut toggle_mode = false;
-
-        egui::Panel::top("chrome")
-            .exact_size(54.0)
-            .frame(egui::Frame::new().fill(tokens.bg))
+        let mut chosen = None;
+        let mut chosen_mode = None;
+        egui::Panel::left("sidebar")
+            .exact_size(218.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.sidebar)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(14, 16)),
+            )
             .show(root, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 53.0), Sense::hover());
-                let painter = ui.painter().clone();
-                painter.line_segment(
-                    [rect.left_bottom(), rect.right_bottom()],
+                // Crisp vertical divider separating the sidebar from the stage.
+                let panel_rect = ui.max_rect().expand2(Vec2::new(14.0, 16.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(panel_rect.right() - 0.5, panel_rect.top()),
+                        Pos2::new(panel_rect.right() - 0.5, panel_rect.bottom()),
+                    ],
                     Stroke::new(1.0, tokens.hairline),
                 );
 
-                let mark = self.paint_wordmark(&painter, rect, jolt);
-                let hit = ui.interact(mark, egui::Id::unique("wordmark"), Sense::click());
-                if hit.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if hit.clicked() {
-                    self.title_click();
-                }
-                if clicks >= 3 && jolt < 0.4 {
-                    painter.text(
-                        Pos2::new(mark.left() + 26.0, mark.bottom() - 2.0),
-                        Align2::LEFT_TOP,
-                        if clicks == 4 { "one more" } else { "again" },
-                        theme::mono(8.0),
-                        alpha(tokens.muted, 0.75),
-                    );
-                }
-
-                // The state chip: phase, and the listener when there is one.
-                let listener = self
-                    .machine
-                    .listener()
-                    .map(|address| format!("on {address}"))
-                    .unwrap_or_else(|| "no listener".into());
-                let chip_text = format!(
-                    "{}  {}  ·  {}",
-                    phase.glyph(),
-                    phase.label().to_uppercase(),
-                    listener
-                );
-                let font = theme::mono(10.0);
-                let galley = painter.layout_no_wrap(chip_text.clone(), font.clone(), tokens.text);
-                let chip = Rect::from_min_size(
-                    Pos2::new(mark.right() + 22.0, rect.center().y - 11.0),
-                    Vec2::new(galley.size().x + 26.0, 22.0),
-                );
-                painter.rect_filled(
-                    chip,
-                    CornerRadius::same(11),
-                    mix(tokens.bg, tint, if tokens.is_dark { 0.12 } else { 0.08 }),
-                );
-                painter.rect_stroke(
-                    chip,
-                    CornerRadius::same(11),
-                    Stroke::new(1.0, alpha(tint, 0.55)),
-                    StrokeKind::Inside,
-                );
-                painter.circle_filled(Pos2::new(chip.left() + 11.0, chip.center().y), 3.0, tint);
-                painter.text(
-                    Pos2::new(chip.left() + 20.0, chip.center().y),
-                    Align2::LEFT_CENTER,
-                    chip_text,
-                    font,
-                    if phase == Phase::Idle {
-                        tokens.muted
+                ui.horizontal(|ui| {
+                    let (mark_rect, mark_hit) =
+                        ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::click());
+                    if let Some(brand) = &self.brand {
+                        ui.painter().image(
+                            brand.id(),
+                            mark_rect,
+                            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     } else {
-                        mix(tokens.text, tint, 0.35)
-                    },
-                );
-
-                // Right: the theme switch, and the version.
-                let switch = Rect::from_min_size(
-                    Pos2::new(rect.right() - 96.0, rect.center().y - 12.0),
-                    Vec2::new(76.0, 24.0),
-                );
-                let hit = ui.interact(switch, egui::Id::unique("theme"), Sense::click());
-                if hit.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let hover = hit.hovered();
-                let painter = ui.painter();
-                painter.rect_filled(
-                    switch,
-                    CornerRadius::same(12),
-                    if hover { tokens.surface_hi } else { tokens.surface },
-                );
-                painter.rect_stroke(
-                    switch,
-                    CornerRadius::same(12),
-                    Stroke::new(
-                        1.0,
-                        if hover { tokens.accent_dim } else { tokens.border },
-                    ),
-                    StrokeKind::Inside,
-                );
-                let icon = Pos2::new(switch.left() + 15.0, switch.center().y);
-                if self.mode == Mode::Dark {
-                    painter.circle_filled(icon, 4.2, tokens.accent);
-                    painter.circle_filled(
-                        Pos2::new(icon.x + 2.4, icon.y - 1.8),
-                        3.6,
-                        if hover { tokens.surface_hi } else { tokens.surface },
-                    );
-                } else {
-                    painter.circle_filled(icon, 3.4, tokens.accent);
-                    for k in 0..6 {
-                        let a = k as f32 / 6.0 * std::f32::consts::TAU;
-                        painter.line_segment(
-                            [
-                                Pos2::new(icon.x + a.cos() * 5.4, icon.y + a.sin() * 5.4),
-                                Pos2::new(icon.x + a.cos() * 7.4, icon.y + a.sin() * 7.4),
-                            ],
-                            Stroke::new(1.0, tokens.accent),
+                        let painter = ui.painter();
+                        painter.rect_filled(mark_rect, CornerRadius::same(9), tokens.accent);
+                        painter.text(
+                            mark_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Z",
+                            theme::display(17.0),
+                            tokens.on_accent,
                         );
                     }
-                }
-                painter.text(
-                    Pos2::new(switch.left() + 27.0, switch.center().y),
-                    Align2::LEFT_CENTER,
-                    if self.mode == Mode::Dark { "dark" } else { "light" },
-                    theme::mono(9.5),
-                    tokens.muted,
+                    if mark_hit.clicked() {
+                        self.mark_click();
+                    }
+                    if mark_hit.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("ZeroNet")
+                                .strong()
+                                .font(theme::display(16.0))
+                                .color(tokens.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .font(theme::mono(9.5))
+                                .color(tokens.muted),
+                        );
+                    });
+                });
+                ui.add_space(14.0);
+                let div_w = ui.available_width();
+                let (div_r, _) = ui.allocate_exact_size(Vec2::new(div_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [div_r.left_center(), div_r.right_center()],
+                    Stroke::new(1.0, tokens.hairline),
                 );
-                if hit.clicked() {
-                    toggle_mode = true;
-                }
-                painter.text(
-                    Pos2::new(switch.left() - 16.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    concat!("v", env!("CARGO_PKG_VERSION")),
-                    theme::mono(8.5),
-                    alpha(tokens.muted, 0.6),
-                );
-            });
+                ui.add_space(14.0);
 
-        if toggle_mode {
-            let next = self.mode.other();
+                ui.label(
+                    egui::RichText::new("SECTIONS")
+                        .font(theme::label())
+                        .color(alpha(tokens.muted, 0.85)),
+                );
+                ui.add_space(8.0);
+                for (index, (tab, label)) in Tab::ALL.iter().enumerate() {
+                    let selected = self.tab == *tab;
+                    let (rect, hit) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                    let painter = ui.painter();
+                    if selected {
+                        widgets::rounded_gradient_h(
+                            painter,
+                            rect,
+                            9.0,
+                            mix(tokens.accent_tint, tokens.accent, if tokens.is_dark { 0.14 } else { 0.10 }),
+                            if tokens.is_dark {
+                                tokens.surface_top
+                            } else {
+                                tokens.accent_tint
+                            },
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(9),
+                            Stroke::new(1.0, alpha(tokens.accent, if tokens.is_dark { 0.55 } else { 0.45 })),
+                            StrokeKind::Inside,
+                        );
+                    } else if hit.hovered() {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(9),
+                            alpha(tokens.surface_hi, 0.65),
+                        );
+                    }
+                    if hit.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let icon = match tab {
+                        Tab::Dashboard => widgets::Icon::Dashboard,
+                        Tab::Profiles => widgets::Icon::Profiles,
+                        Tab::Ledger => widgets::Icon::Ledger,
+                        Tab::Diagnostics => widgets::Icon::Diagnostics,
+                        Tab::Settings => widgets::Icon::Settings,
+                    };
+                    widgets::draw_icon(
+                        painter,
+                        icon,
+                        Pos2::new(rect.left() + 20.0, rect.center().y),
+                        15.0,
+                        if selected {
+                            if tokens.is_dark {
+                                tokens.accent_bright
+                            } else {
+                                tokens.accent
+                            }
+                        } else if hit.hovered() {
+                            tokens.text_soft
+                        } else {
+                            tokens.muted
+                        },
+                    );
+                    painter.text(
+                        Pos2::new(rect.left() + 40.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        *label,
+                        theme::display(13.0),
+                        if selected { tokens.text } else { tokens.text_soft },
+                    );
+                    // Bordered keycap number badge.
+                    let cap = Rect::from_center_size(
+                        Pos2::new(rect.right() - 16.0, rect.center().y),
+                        Vec2::new(18.0, 18.0),
+                    );
+                    painter.rect_filled(
+                        cap,
+                        CornerRadius::same(4),
+                        if selected {
+                            alpha(tokens.accent, if tokens.is_dark { 0.18 } else { 0.14 })
+                        } else {
+                            tokens.stage
+                        },
+                    );
+                    painter.rect_stroke(
+                        cap,
+                        CornerRadius::same(4),
+                        Stroke::new(
+                            1.0,
+                            if selected {
+                                alpha(tokens.accent, 0.45)
+                            } else {
+                                tokens.border_soft
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        cap.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{}", index + 1),
+                        theme::mono(9.5),
+                        if selected {
+                            if tokens.is_dark {
+                                tokens.accent_bright
+                            } else {
+                                tokens.accent
+                            }
+                        } else {
+                            alpha(tokens.muted, 0.8)
+                        },
+                    );
+                    if hit.clicked() {
+                        chosen = Some(*tab);
+                    }
+                    ui.add_space(4.0);
+                }
+
+                ui.add_space((ui.available_height() - 134.0).max(12.0));
+
+                // Pinned bottom status summary card.
+                let (card, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 82.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(card, CornerRadius::same(10), tokens.surface);
+                painter.rect_stroke(
+                    card,
+                    CornerRadius::same(10),
+                    tokens.frame_soft(),
+                    StrokeKind::Inside,
+                );
+                painter.circle_filled(
+                    Pos2::new(card.left() + 14.0, card.top() + 18.0),
+                    5.5,
+                    alpha(tint, 0.22),
+                );
+                painter.circle_filled(
+                    Pos2::new(card.left() + 14.0, card.top() + 18.0),
+                    3.2,
+                    tint,
+                );
+                painter.text(
+                    Pos2::new(card.left() + 25.0, card.top() + 18.0),
+                    Align2::LEFT_CENTER,
+                    phase.label().to_uppercase(),
+                    theme::mono(10.0),
+                    if tokens.is_dark {
+                        mix(tint, Color32::WHITE, 0.16)
+                    } else {
+                        tint
+                    },
+                );
+                let listener_text = self
+                    .machine
+                    .listener()
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "No listener bound · Idle".to_string());
+                painter.text(
+                    Pos2::new(card.left() + 12.0, card.top() + 38.0),
+                    Align2::LEFT_TOP,
+                    listener_text,
+                    theme::display(10.5),
+                    tokens.text_soft,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(card.left() + 12.0, card.top() + 58.0),
+                        Pos2::new(card.right() - 12.0, card.top() + 58.0),
+                    ],
+                    Stroke::new(1.0, tokens.hairline),
+                );
+                let engine_text = match self.connected_since {
+                    Some(at) if phase.is_live() => format!("Up {}", format_elapsed(at)),
+                    _ => "Engine idle".to_string(),
+                };
+                painter.text(
+                    Pos2::new(card.left() + 12.0, card.bottom() - 8.0),
+                    Align2::LEFT_BOTTOM,
+                    engine_text,
+                    theme::display(10.0),
+                    alpha(tokens.muted, 0.85),
+                );
+
+                ui.add_space(10.0);
+                let mut mode = self.mode;
+                if widgets::theme_toggle(ui, &tokens, &mut mode) {
+                    chosen_mode = Some(mode);
+                }
+            });
+        if let Some(tab) = chosen {
+            self.tab = tab;
+        }
+        if let Some(next) = chosen_mode {
             let ctx = root.ctx().clone();
             self.set_mode(&ctx, next);
         }
     }
 
-    fn paint_wordmark(&self, painter: &egui::Painter, rect: Rect, jolt: f32) -> Rect {
-        let tokens = self.tokens;
-        let clock = self.clock;
-        let base = Pos2::new(rect.left() + 20.0, rect.center().y - 10.0);
-        // The mark: three rings and a core, drawn not imported.
-        for k in 0..3 {
-            painter.circle_stroke(
-                Pos2::new(base.x + 8.0, base.y + 10.0),
-                3.0 + k as f32 * 4.2,
-                Stroke::new(1.0, alpha(tokens.accent, 0.5 - k as f32 * 0.13)),
-            );
+    /// Count clicks on the sidebar mark. The fifth one opens the instrument
+    /// test card, the gesture the wordmark used to carry before the sidebar
+    /// replaced it. The count resets so the card can be reached again.
+    fn mark_click(&mut self) {
+        self.title_clicks += 1;
+        if self.title_clicks >= 5 {
+            self.title_clicks = 0;
+            self.calibration = true;
+            self.calibration_opened = self.clock;
         }
-        painter.circle_filled(
-            Pos2::new(base.x + 8.0, base.y + 10.0),
-            1.8,
-            tokens.accent_bright,
-        );
-
-        let font = egui::FontId::monospace(19.0);
-        let mut x = base.x + 26.0;
-        let color = mix(tokens.accent, Color32::WHITE, 0.12 * jolt);
-        for (index, letter) in "ZERONET".chars().enumerate() {
-            let angle = (clock * 31.0 + index as f32 * 1.4).sin() * 0.055 * jolt;
-            let dy = (clock * 43.0 + index as f32 * 1.9).sin() * 2.6 * jolt;
-            let galley = painter.layout_no_wrap(letter.to_string(), font.clone(), color);
-            let advance = galley.size().x;
-            if jolt > 0.02 {
-                for (offset, tint) in [
-                    (-2.6 * jolt, Color32::from_rgb(255, 43, 214)),
-                    (2.6 * jolt, Color32::from_rgb(34, 227, 255)),
-                ] {
-                    painter.add(TextShape {
-                        pos: Pos2::new(x + offset, base.y + dy),
-                        galley: galley.clone(),
-                        underline: Stroke::NONE,
-                        fallback_color: tint,
-                        override_text_color: Some(alpha(tint, 0.5 * jolt)),
-                        opacity_factor: 1.0,
-                        angle,
-                    });
-                }
-            }
-            painter.add(TextShape {
-                pos: Pos2::new(x, base.y + dy),
-                galley,
-                underline: Stroke::NONE,
-                fallback_color: color,
-                override_text_color: Some(color),
-                opacity_factor: 1.0,
-                angle,
-            });
-            x += advance + 1.5;
-        }
-        Rect::from_min_max(
-            Pos2::new(rect.left() + 14.0, base.y - 4.0),
-            Pos2::new(x, base.y + 26.0),
-        )
-    }
-
-    fn rail(&mut self, root: &mut egui::Ui) {
-        let tokens = self.tokens;
-        let phase = self.machine.phase();
-        let tint = self.anim.tint.get();
-        let clock = self.clock;
-        let dt = self.dt;
-        let reduced = self.reduced;
-        let current = self.tab;
-        let listener = self.machine.listener().map(str::to_string);
-        let since = self.connected_since;
-        let selected_index = Tab::ALL
-            .iter()
-            .position(|(tab, _)| *tab == current)
-            .unwrap_or(0);
-
-        // The marker is a position on the rail, not a per-row flag: stepping
-        // it toward the chosen index lets the highlight glide between rows.
-        if reduced {
-            self.anim.rail_marker.snap(selected_index as f32);
-        } else {
-            self.anim.rail_marker.step(selected_index as f32, dt);
-        }
-        let marker = self.anim.rail_marker.get();
-        let mut chosen = None;
-
-        egui::Panel::left("rail")
-            .exact_size(168.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(tokens.bg))
-            .show(root, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(167.0, ui.available_height()), Sense::hover());
-                let painter = ui.painter().clone();
-
-                // The rail's edge. While the machine runs, a bright segment
-                // travels down it: the same signal the stage draws on the globe.
-                painter.line_segment(
-                    [rect.right_top(), rect.right_bottom()],
-                    Stroke::new(1.0, tokens.hairline),
-                );
-                if phase.is_live() && !reduced {
-                    let span = 54.0;
-                    let travel = (clock * 80.0) % (rect.height() + span) - span;
-                    for step in 0..14 {
-                        let t = step as f32 / 13.0;
-                        let y = travel + t * span;
-                        if y <= rect.top() || y >= rect.bottom() {
-                            continue;
-                        }
-                        let fade = (1.0 - (t - 0.5).abs() * 2.0).max(0.0);
-                        painter.line_segment(
-                            [
-                                Pos2::new(rect.right() - 0.5, y),
-                                Pos2::new(rect.right() - 0.5, y + span / 13.0),
-                            ],
-                            Stroke::new(1.5, alpha(tint, fade * 0.45)),
-                        );
-                    }
-                }
-
-                let row_h = 56.0;
-                let gap = 6.0;
-                let left = rect.left() + 12.0;
-                let width = rect.width() - 24.0;
-                let top = rect.top() + 18.0;
-
-                // The pill that carries the selection, drawn once at an
-                // interpolated position so it reads as one object moving.
-                let pill = Rect::from_min_size(
-                    Pos2::new(left, top + marker * (row_h + gap)),
-                    Vec2::new(width, row_h),
-                );
-                painter.rect_filled(pill, CornerRadius::same(3), alpha(tokens.surface, 0.92));
-                painter.rect_stroke(
-                    pill,
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, alpha(tokens.accent, 0.30)),
-                    StrokeKind::Inside,
-                );
-                painter.rect_filled(
-                    Rect::from_min_size(
-                        Pos2::new(pill.left(), pill.top() + 13.0),
-                        Vec2::new(2.0, pill.height() - 26.0),
-                    ),
-                    CornerRadius::same(1),
-                    tokens.accent,
-                );
-
-                for (index, (tab, label)) in Tab::ALL.iter().enumerate() {
-                    let row = Rect::from_min_size(
-                        Pos2::new(left, top + index as f32 * (row_h + gap)),
-                        Vec2::new(width, row_h),
-                    );
-                    let hit = ui.interact(row, egui::Id::unique(("rail", index)), Sense::click());
-                    if hit.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-
-                    let selected = current == *tab;
-                    let hover = self.anim.rail_hover[index].step(
-                        if hit.hovered() { 1.0 } else { 0.0 },
-                        if reduced { 1.0 } else { dt },
-                    );
-                    let select = self.anim.rail_select[index].step(
-                        if selected { 1.0 } else { 0.0 },
-                        if reduced { 1.0 } else { dt },
-                    );
-
-                    let icon = Pos2::new(row.left() + 25.0 + hover * 1.5, row.center().y);
-                    if select > 0.01 {
-                        painter.circle_stroke(
-                            icon,
-                            9.0 + 9.0 * select,
-                            Stroke::new(1.0, alpha(tokens.accent, 0.20 * (1.0 - select))),
-                        );
-                    }
-                    let ink = mix(tokens.muted, tokens.accent_bright, select.max(hover * 0.35));
-                    Self::nav_glyph(&painter, *tab, icon, ink, 1.2);
-
-                    painter.text(
-                        Pos2::new(row.left() + 45.0 + hover * 2.0, row.center().y - 7.0),
-                        Align2::LEFT_CENTER,
-                        label.to_uppercase(),
-                        theme::mono(10.5),
-                        mix(tokens.muted, tokens.text, select.max(hover * 0.5)),
-                    );
-                    painter.text(
-                        Pos2::new(row.left() + 45.0 + hover * 2.0, row.center().y + 8.0),
-                        Align2::LEFT_CENTER,
-                        Self::nav_note(*tab),
-                        theme::mono(8.0),
-                        alpha(tokens.muted, 0.55 + 0.40 * select.max(hover)),
-                    );
-
-                    if hit.clicked() {
-                        chosen = Some(*tab);
-                    }
-                }
-
-                // A quiet spine joins the navigation to the state readout, with
-                // one dot travelling down it: the rail is a circuit, not a list.
-                let card_top = rect.bottom() - 140.0;
-                let spine_start = top + 4.0 * (row_h + gap) + row_h + 10.0;
-                let spine_end = card_top - 14.0;
-                if spine_end > spine_start {
-                    let x = left + 25.0;
-                    let mut y = spine_start;
-                    while y < spine_end {
-                        let segment = (spine_end - y).min(3.0);
-                        painter.line_segment(
-                            [Pos2::new(x, y), Pos2::new(x, y + segment)],
-                            Stroke::new(1.0, alpha(tokens.hairline, 0.9)),
-                        );
-                        y += 7.0;
-                    }
-                    let travel = if reduced {
-                        0.0
-                    } else {
-                        ((clock * 0.16) % 1.0) * (spine_end - spine_start)
-                    };
-                    for trail in (0..5).rev() {
-                        let fade = 1.0 - trail as f32 / 5.0;
-                        painter.circle_filled(
-                            Pos2::new(x, spine_start + travel - trail as f32 * 3.0),
-                            1.4 * fade,
-                            alpha(tint, 0.30 * fade),
-                        );
-                    }
-                    painter.circle_filled(Pos2::new(x, spine_start + travel), 1.8, tint);
-                }
-
-                // The state spine: a live readout, not a label. The wave is a
-                // breath in the machine's colour; it never claims a rate.
-                let card = Rect::from_min_size(
-                    Pos2::new(rect.left() + 12.0, card_top),
-                    Vec2::new(rect.width() - 24.0, 128.0),
-                );
-                painter.rect_filled(card, CornerRadius::same(3), alpha(tokens.surface, 0.7));
-                painter.rect_stroke(
-                    card,
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, tokens.hairline),
-                    StrokeKind::Inside,
-                );
-
-                let dot = Pos2::new(card.left() + 14.0, card.top() + 16.0);
-                let pulse = if phase.is_live() && !reduced {
-                    (clock * 2.6).sin().max(0.0)
-                } else {
-                    0.0
-                };
-                painter.circle_filled(dot, 3.0 + pulse * 1.2, tint);
-                painter.circle_stroke(
-                    dot,
-                    5.0 + pulse * 3.0,
-                    Stroke::new(1.0, alpha(tint, 0.20 * (1.0 - pulse))),
-                );
-                painter.text(
-                    Pos2::new(card.left() + 24.0, card.top() + 16.0),
-                    Align2::LEFT_CENTER,
-                    phase.label().to_uppercase(),
-                    theme::mono(9.5),
-                    tint,
-                );
-                painter.text(
-                    Pos2::new(card.left() + 10.0, card.top() + 33.0),
-                    Align2::LEFT_TOP,
-                    listener.as_deref().unwrap_or("no listener"),
-                    theme::mono(8.5),
-                    alpha(tokens.muted, 0.9),
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(card.left() + 10.0, card.top() + 46.0),
-                        Pos2::new(card.right() - 10.0, card.top() + 46.0),
-                    ],
-                    Stroke::new(1.0, alpha(tokens.hairline, 0.9)),
-                );
-
-                let wave = Rect::from_min_max(
-                    Pos2::new(card.left() + 10.0, card.top() + 52.0),
-                    Pos2::new(card.right() - 10.0, card.top() + 100.0),
-                );
-                let mid = wave.center().y;
-                painter.line_segment(
-                    [Pos2::new(wave.left(), mid), Pos2::new(wave.right(), mid)],
-                    Stroke::new(1.0, alpha(tokens.hairline, 0.8)),
-                );
-                let amp = match phase {
-                    Phase::Carrying => 9.0,
-                    Phase::Listening | Phase::Arming | Phase::Parsing => 6.0,
-                    Phase::Draining => 4.0,
-                    Phase::Failed => 2.0,
-                    _ => 2.5,
-                } * if reduced { 0.0 } else { 1.0 };
-                let steps = 48;
-                let mut front = Vec::with_capacity(steps + 1);
-                let mut back = Vec::with_capacity(steps + 1);
-                for step in 0..=steps {
-                    let t = step as f32 / steps as f32;
-                    let x = wave.left() + t * wave.width();
-                    let env = (t * std::f32::consts::PI).sin();
-                    let y = mid
-                        + ((clock * 2.1 + t * 10.0).sin() * 0.7
-                            + (clock * 3.7 - t * 17.0).sin() * 0.3)
-                            * amp
-                            * env;
-                    let y2 = mid + (clock * 1.4 - t * 7.0).sin() * amp * 0.45 * env;
-                    front.push(Pos2::new(x, y));
-                    back.push(Pos2::new(x, y2));
-                }
-                painter.add(egui::Shape::line(
-                    back,
-                    Stroke::new(1.0, alpha(tint, 0.20)),
-                ));
-                painter.add(egui::Shape::line(
-                    front,
-                    Stroke::new(1.2, alpha(tint, 0.8)),
-                ));
-
-                painter.text(
-                    Pos2::new(card.left() + 10.0, card.bottom() - 10.0),
-                    Align2::LEFT_BOTTOM,
-                    since
-                        .map(|since| format!("up {}", format_elapsed(since)))
-                        .unwrap_or_else(|| "not connected".into()),
-                    theme::mono(8.5),
-                    alpha(tokens.muted, 0.85),
-                );
-                if phase.is_live() {
-                    painter.text(
-                        Pos2::new(card.right() - 10.0, card.bottom() - 10.0),
-                        Align2::RIGHT_BOTTOM,
-                        "LIVE",
-                        theme::mono(8.0),
-                        alpha(tint, 0.8),
-                    );
-                }
-            });
-
-        if let Some(tab) = chosen {
-            self.tab = tab;
-        }
-    }
-
-fn nav_note(tab: Tab) -> &'static str {
-    match tab {
-        Tab::Dashboard => "the stage",
-        Tab::Profiles => "stored routes",
-        Tab::Ledger => "claims & proof",
-        Tab::Diagnostics => "the bundle",
-        Tab::Settings => "ports & theme",
-    }
-}
-
-/// One line-art glyph per tab, drawn from primitives rather than shipped as an
-/// icon font or a texture: the rail stays crisp at any scale and carries no
-/// asset. `center` is the glyph's middle, `weight` the main stroke width.
-fn nav_glyph(painter: &egui::Painter, tab: Tab, center: Pos2, color: Color32, weight: f32) {
-    let stroke = Stroke::new(weight, color);
-    let thin = Stroke::new(1.0, color);
-    match tab {
-        // A globe: the horizon, the equator, one meridian, and a satellite.
-        Tab::Dashboard => {
-            painter.circle_stroke(center, 6.2, stroke);
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - 6.2, center.y),
-                    Pos2::new(center.x + 6.2, center.y),
-                ],
-                thin,
-            );
-            let mut meridian = Vec::with_capacity(19);
-            for step in 0..=18 {
-                let angle = step as f32 / 18.0 * std::f32::consts::TAU;
-                meridian.push(Pos2::new(
-                    center.x + angle.sin() * 2.7,
-                    center.y - angle.cos() * 6.2,
-                ));
-            }
-            painter.add(egui::Shape::line(meridian, thin));
-            painter.circle_filled(Pos2::new(center.x + 4.6, center.y - 4.0), 1.3, color);
-        }
-        // Two stored cards, the front one holding two rows.
-        Tab::Profiles => {
-            painter.rect_stroke(
-                Rect::from_center_size(center + Vec2::new(-1.6, -1.6), Vec2::new(10.0, 12.0)),
-                CornerRadius::same(2),
-                thin,
-                StrokeKind::Inside,
-            );
-            let front =
-                Rect::from_center_size(center + Vec2::new(1.6, 1.6), Vec2::new(10.0, 12.0));
-            painter.rect_filled(front, CornerRadius::same(2), alpha(color, 0.14));
-            painter.rect_stroke(front, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            for row in 0..2 {
-                let y = front.top() + 4.0 + row as f32 * 3.2;
-                painter.line_segment(
-                    [Pos2::new(front.left() + 2.5, y), Pos2::new(front.right() - 2.5, y)],
-                    thin,
-                );
-            }
-        }
-        // Three ledger rows, each a dot and a line of unequal length.
-        Tab::Ledger => {
-            for (row, len) in [6.0f32, 4.5, 5.5].iter().enumerate() {
-                let y = center.y - 4.0 + row as f32 * 4.0;
-                painter.circle_filled(Pos2::new(center.x - 5.5, y), 1.0, color);
-                painter.line_segment(
-                    [
-                        Pos2::new(center.x - 2.5, y),
-                        Pos2::new(center.x + 2.5 + len, y),
-                    ],
-                    thin,
-                );
-            }
-        }
-        // A pulse trace: the shape of a measurement, not a heartbeat icon.
-        Tab::Diagnostics => {
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(center.x - 7.0, center.y),
-                    Pos2::new(center.x - 4.0, center.y),
-                    Pos2::new(center.x - 2.0, center.y - 4.5),
-                    Pos2::new(center.x + 0.5, center.y + 5.0),
-                    Pos2::new(center.x + 3.0, center.y - 2.5),
-                    Pos2::new(center.x + 5.0, center.y),
-                    Pos2::new(center.x + 7.0, center.y),
-                ],
-                stroke,
-            ));
-        }
-        // Three sliders with their knobs at different stops.
-        Tab::Settings => {
-            for (row, knob) in [-4.0f32, 2.0, -1.0].iter().enumerate() {
-                let y = center.y - 4.0 + row as f32 * 4.0;
-                painter.line_segment(
-                    [Pos2::new(center.x - 6.0, y), Pos2::new(center.x + 6.0, y)],
-                    thin,
-                );
-                painter.circle_filled(Pos2::new(center.x + knob, y), 1.6, color);
-            }
-        }
-    }
-}
-
-    fn recorder(&mut self, root: &mut egui::Ui) {
-        let tokens = self.tokens;
-        let entries: Vec<(String, String)> = self
-            .machine
-            .log()
-            .filter(|transition| !transition.note)
-            .map(|transition| {
-                (
-                    transition.at.elapsed().as_secs().to_string(),
-                    transition.to.label().to_string(),
-                )
-            })
-            .collect();
-
-        egui::Panel::bottom("recorder")
-            .exact_size(60.0)
-            .frame(egui::Frame::new().fill(tokens.bg))
-            .show(root, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 59.0), Sense::hover());
-                let painter = ui.painter().clone();
-                painter.line_segment(
-                    [rect.left_top(), rect.right_top()],
-                    Stroke::new(1.0, tokens.hairline),
-                );
-                painter.text(
-                    Pos2::new(rect.left() + 20.0, rect.top() + 14.0),
-                    Align2::LEFT_TOP,
-                    "RECORDER",
-                    theme::label(),
-                    alpha(tokens.muted, 0.85),
-                );
-                painter.text(
-                    Pos2::new(rect.left() + 20.0, rect.top() + 29.0),
-                    Align2::LEFT_TOP,
-                    if entries.is_empty() {
-                        "no entries".to_string()
-                    } else {
-                        format!("{} entries", entries.len())
-                    },
-                    theme::mono(9.0),
-                    alpha(tokens.muted, 0.6),
-                );
-
-                if entries.is_empty() {
-                    painter.text(
-                        Pos2::new(rect.left() + 110.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        "Nothing has run in this window. Bind a listener to start the tape.",
-                        theme::mono(10.0),
-                        tokens.muted,
-                    );
-                } else {
-                    let mut x = rect.left() + 110.0;
-                    let skip = entries.len().saturating_sub(6);
-                    let shown: Vec<_> = entries.iter().skip(skip).collect();
-                    for (index, (age, phase)) in shown.iter().enumerate() {
-                        let text = format!("{age}s  {phase}");
-                        let galley =
-                            painter.layout_no_wrap(text.clone(), theme::mono(10.0), tokens.text);
-                        if x + galley.size().x > rect.right() - 20.0 {
-                            break;
-                        }
-                        let color = match phase.as_str() {
-                            "failed" => tokens.err,
-                            "carrying traffic" | "listening" => tokens.ok,
-                            "stopped" => tokens.muted,
-                            _ => tokens.accent,
-                        };
-                        painter.text(
-                            Pos2::new(x, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            text,
-                            theme::mono(10.0),
-                            color,
-                        );
-                        x += galley.size().x + 22.0;
-                        if index + 1 < shown.len() {
-                            painter.circle_filled(
-                                Pos2::new(x - 11.0, rect.center().y),
-                                1.2,
-                                alpha(tokens.muted, 0.5),
-                            );
-                        }
-                    }
-                }
-            });
     }
 }
 
@@ -1759,11 +1597,14 @@ fn parse_launch() -> Launch {
                     launch.route = value;
                 }
             }
+            "--onboarding" => launch.onboarding = true,
             "--calibrate" => launch.calibrate = true,
+            "--locked" => launch.locked = true,
             "--connect" => launch.connect = true,
+            "--demo" => launch.demo = true,
             "--help" => {
                 println!(
-                    "zeronet-gui [--capture PATH] [--size 1440x900] [--theme dark|light]\n                     \t[--tab dashboard|profiles|ledger|diagnostics|settings]\n                     \t[--route NL] [--calibrate] [--settle MS]"
+                    "zeronet-gui [--capture PATH] [--size 1440x900] [--theme dark|light]\n                     \t[--tab dashboard|profiles|ledger|diagnostics|settings]\n                     \t[--route NL] [--onboarding] [--locked] [--calibrate] [--connect] [--demo] [--settle MS]"
                 );
                 std::process::exit(0);
             }
@@ -1784,7 +1625,11 @@ fn parse_launch() -> Launch {
 /// (IHDR, IDAT, PLTE/tRNS for a palette image); ancillary chunks are skipped.
 fn app_icon() -> egui::IconData {
     match decode_png(ICON_PNG) {
-        Some((rgba, width, height)) => egui::IconData { rgba, width, height },
+        Some((rgba, width, height)) => egui::IconData {
+            rgba,
+            width,
+            height,
+        },
         None => egui::IconData::default(),
     }
 }
@@ -1843,9 +1688,17 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         let filter = row[0];
         let mut line = row[1..].to_vec();
         for i in 0..stride {
-            let a = if i >= channels as usize { line[i - channels as usize] } else { 0 };
+            let a = if i >= channels as usize {
+                line[i - channels as usize]
+            } else {
+                0
+            };
             let b = prior[i];
-            let c = if i >= channels as usize { prior[i - channels as usize] } else { 0 };
+            let c = if i >= channels as usize {
+                prior[i - channels as usize]
+            } else {
+                0
+            };
             let predict = match filter {
                 0 => 0,
                 1 => a,
@@ -1853,8 +1706,18 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
                 3 => ((a as u16 + b as u16) / 2) as u8,
                 4 => {
                     let p = a as i16 + b as i16 - c as i16;
-                    let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
-                    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                    let (pa, pb, pc) = (
+                        (p - a as i16).abs(),
+                        (p - b as i16).abs(),
+                        (p - c as i16).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
                 }
                 _ => return None,
             };
@@ -1918,7 +1781,9 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
                 } else {
                     let (hlit, hdist) = (bits.read(5)? as usize + 257, bits.read(5)? as usize + 1);
                     let hclen = bits.read(4)? as usize + 4;
-                    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                    let order = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
                     let mut code_lengths = [0u8; 19];
                     for &slot in order.iter().take(hclen) {
                         code_lengths[slot] = bits.read(3)? as u8;
@@ -1951,22 +1816,36 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
                     let dist = Huffman::new(&lengths[hlit..])?;
                     (lit, dist)
                 };
-                let length_base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-                let length_extra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-                let dist_base = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-                let dist_extra = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+                let length_base = [
+                    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67,
+                    83, 99, 115, 131, 163, 195, 227, 258,
+                ];
+                let length_extra = [
+                    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5,
+                    5, 5, 0,
+                ];
+                let dist_base = [
+                    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+                    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+                ];
+                let dist_extra = [
+                    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11,
+                    11, 12, 12, 13, 13,
+                ];
                 loop {
                     match lit.symbol(&mut bits)? {
                         n @ 0..=255 => out.push(n as u8),
                         256 => break,
                         n @ 257..=285 => {
                             let i = n as usize - 257;
-                            let len = length_base[i] as usize + bits.read(length_extra[i] as u32)? as usize;
+                            let len = length_base[i] as usize
+                                + bits.read(length_extra[i] as u32)? as usize;
                             let d = dist.symbol(&mut bits)? as usize;
                             if d >= dist_base.len() {
                                 return None;
                             }
-                            let back = dist_base[d] as usize + bits.read(dist_extra[d] as u32)? as usize;
+                            let back =
+                                dist_base[d] as usize + bits.read(dist_extra[d] as u32)? as usize;
                             if back > out.len() {
                                 return None;
                             }
@@ -1996,7 +1875,11 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, at: 0, bit: 0 }
+        Self {
+            data,
+            at: 0,
+            bit: 0,
+        }
     }
 
     /// Read `count` bits, first bit read into the least significant place:
@@ -2083,6 +1966,36 @@ fn fixed_dist() -> Huffman {
     Huffman::new(&lengths).expect("fixed distance table")
 }
 
+/// Populate a temporary database with synthetic RFC 5737 profiles for `--demo`.
+fn seed_demo_profiles(db: &Database) {
+    let reality = r#"{
+  "outbounds": [{
+    "protocol": "vless",
+    "settings": {"vnext": [{"address": "203.0.113.10", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+    "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "example.com", "publicKey": "example-public-key-placeholder", "shortId": "0123abcd"}}
+  }]
+}"#;
+    let ws = r#"{
+  "outbounds": [{
+    "protocol": "vless",
+    "settings": {"vnext": [{"address": "203.0.113.20", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000002", "encryption": "none"}]}]},
+    "streamSettings": {"network": "ws", "security": "tls", "tlsSettings": {"serverName": "example.com"}}
+  }]
+}"#;
+    let trojan = r#"{
+  "outbounds": [{
+    "protocol": "trojan",
+    "settings": {"servers": [{"address": "203.0.113.30", "port": 443, "password": "demo-password"}]},
+    "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "example.com"}}
+  }]
+}"#;
+    if let Ok(id) = db.insert_config("Demo — VLESS Reality", "vless", "203.0.113.10", 443, reality, None) {
+        let _ = db.set_active_config(id);
+    }
+    let _ = db.insert_config("Demo — VLESS WS+TLS", "vless", "203.0.113.20", 443, ws, None);
+    let _ = db.insert_config("Demo — Trojan TLS", "trojan", "203.0.113.30", 443, trojan, None);
+}
+
 fn main() -> eframe::Result<()> {
     let launch = parse_launch();
     let options = eframe::NativeOptions {
@@ -2139,10 +2052,10 @@ mod tests {
     #[test]
     fn emoji_become_letters_and_other_scripts_survive() {
         assert_eq!(display_name("\u{1F1F3}\u{1F1F1} | VLESS"), "NL | VLESS");
-        assert_eq!(display_name("\u{1F4F1}| @RADPVNE"), "| @RADPVNE");
-        assert_eq!(display_name("Ohio-Backup"), "Ohio-Backup");
+        assert_eq!(display_name("\u{1F4F1}| Demo"), "| Demo");
+        assert_eq!(display_name("Frankfurt-Demo"), "Frankfurt-Demo");
         assert!(has_arabic("\u{0644}\u{06AF}\u{0631}\u{0627}\u{0645}"));
-        assert!(!has_arabic("Ohio-Backup"));
+        assert!(!has_arabic("Frankfurt-Demo"));
     }
 
     #[test]

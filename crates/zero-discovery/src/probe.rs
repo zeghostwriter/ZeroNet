@@ -106,10 +106,19 @@ pub async fn resolve(host: &str, port: u16, timeout: Duration) -> Result<Vec<Soc
 }
 
 /// Time a TCP handshake to `host:port`. Name resolution is excluded from the
-/// measurement but included in the timeout.
+/// measurement but gets its own budget.
+///
+/// The 1.5 s stage budget covered DNS too, and a filtered proxy hostname needs
+/// the encrypted fallback (and sometimes its next resolver) before it answers:
+/// every such candidate died in `dns: timed out` and never reached the
+/// handshake, while the runtime — which allows the resolver 8 s — would have
+/// connected. Resolution therefore gets up to [`RESOLVE_TIMEOUT`], and the
+/// connect keeps the caller's budget.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
+
 pub async fn tcp_ping(host: &str, port: u16, timeout: Duration) -> Result<Duration, String> {
+    let addresses = resolve(host, port, timeout.max(RESOLVE_TIMEOUT)).await?;
     let deadline = Instant::now() + timeout;
-    let addresses = resolve(host, port, timeout).await?;
     let mut last_error = String::from("no address answered");
     // At most two addresses: a feed server with a dozen A records is not
     // worth a dozen connects in a sweep of thousands.
@@ -338,6 +347,12 @@ pub async fn real_test(
     timeout: Duration,
     confirm: Option<Duration>,
 ) -> Result<u64, String> {
+    // The evasion ladder below is up to nine attempts, each with the full
+    // per-attempt timeout (and a TLS confirmation on top). Callers budgeted one
+    // timeout, so a single "4 s" link could occupy 30-50 s and the TUI's known
+    // stage waited for the slowest link before showing any result. One absolute
+    // deadline covers the whole ladder.
+    let ladder_deadline = Instant::now() + timeout.saturating_mul(3);
     let plain = real_test_as_is(outbound, target, timeout, confirm).await;
     let Err(error) = &plain else {
         return plain;
@@ -437,6 +452,10 @@ pub async fn real_test(
         }
     }
     for (attempt, label) in ways {
+        if Instant::now() >= ladder_deadline {
+            failures = format!("{failures}; the remaining evasion attempts ran out of time");
+            break;
+        }
         match real_test_as_is(&attempt, target, timeout, confirm).await {
             Ok(delay) => return Ok(delay),
             Err(second) => failures = format!("{failures}; {label}: {second}"),

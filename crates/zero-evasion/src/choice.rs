@@ -406,7 +406,6 @@ impl<S> Watched<S> {
             Phase::Idle | Phase::Answered => None,
         };
     }
-
 }
 
 impl<S> Drop for Watched<S> {
@@ -561,7 +560,16 @@ mod tests {
         let t = server(1092);
         report(t, Way::Urgent, false);
         report(t, Way::Urgent, false);
-        assert_eq!(pick(t, Have { urgent_record: false, ..all }), Some(Way::Record));
+        assert_eq!(
+            pick(
+                t,
+                Have {
+                    urgent_record: false,
+                    ..all
+                }
+            ),
+            Some(Way::Record)
+        );
     }
 
     /// With Fast Open on the device the ladder has a rung between the urgent

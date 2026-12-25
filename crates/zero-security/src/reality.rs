@@ -288,7 +288,23 @@ where
     }
 
     let mut hello_params = tls13::HelloParams::new(params.server_name.to_string());
-    hello_params.fingerprint = params.fingerprint;
+    // Resolve which browser shape is actually going on the wire. `random`
+    // and `randomized` name a per-process draw, and the hello must wear that
+    // draw rather than a fixed Chrome family; the default alias is Chrome 155.
+    let shape = params
+        .fingerprint_name
+        .as_deref()
+        .and_then(crate::utls_profiles::resolved_random_name)
+        .unwrap_or_else(|| params.fingerprint_name.as_deref().unwrap_or("chrome"));
+    hello_params.fingerprint = if shape.starts_with("hellofirefox") {
+        FingerprintProfile::Firefox
+    } else if shape.starts_with("hellosafari") {
+        FingerprintProfile::Safari
+    } else {
+        params.fingerprint
+    };
+    hello_params.chrome_155 = crate::utls_profiles::profile_for_fingerprint(shape)
+        .is_some_and(|profile| std::ptr::eq(profile, crate::utls_profiles::chrome_155_profile()));
     hello_params.hybrid_kem = compatibility.protocol_generation.offers_hybrid_kem();
     if let Some(version) = params.hello_version {
         hello_params.legacy_version = version;

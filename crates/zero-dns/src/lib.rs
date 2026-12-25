@@ -651,11 +651,47 @@ impl Resolver {
         // every dual-stack lookup pay two round trips.
         let results = match strategy {
             QueryStrategy::UseIp => {
-                let (v4, v6) = tokio::join!(
-                    self.lookup_kind(&name, QueryType::A),
-                    self.lookup_kind(&name, QueryType::Aaaa)
-                );
-                vec![v4, v6]
+                // Race the two families. Waiting for both made a name with a
+                // good A answer pay the full timeout of a blocked or filtered
+                // AAAA lookup; once one family answers, the other gets a short
+                // grace so a normal dual-stack name still yields both.
+                let mut v4 = Box::pin(self.lookup_kind(&name, QueryType::A));
+                let mut v6 = Box::pin(self.lookup_kind(&name, QueryType::Aaaa));
+                let (mut done4, mut done6) = (false, false);
+                let (mut result4, mut result6) = (None, None);
+                let mut grace: Option<tokio::time::Instant> = None;
+                loop {
+                    if done4 && done6 {
+                        break;
+                    }
+                    let grace_deadline = async {
+                        match grace {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        result = &mut v4, if !done4 => {
+                            done4 = true;
+                            if result.as_ref().is_ok_and(|ips| !ips.is_empty()) && grace.is_none() {
+                                grace = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(150));
+                            }
+                            result4 = Some(result);
+                        }
+                        result = &mut v6, if !done6 => {
+                            done6 = true;
+                            if result.as_ref().is_ok_and(|ips| !ips.is_empty()) && grace.is_none() {
+                                grace = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(150));
+                            }
+                            result6 = Some(result);
+                        }
+                        _ = grace_deadline, if grace.is_some() => break,
+                    }
+                }
+                vec![
+                    result4.unwrap_or_else(|| Err(ResolveError::NoData(name.to_string()))),
+                    result6.unwrap_or_else(|| Err(ResolveError::NoData(name.to_string()))),
+                ]
             }
             QueryStrategy::UseIpv4 => vec![self.lookup_kind(&name, QueryType::A).await],
             QueryStrategy::UseIpv6 => vec![self.lookup_kind(&name, QueryType::Aaaa).await],
@@ -936,6 +972,21 @@ impl Resolver {
             }
             if stop {
                 break;
+            }
+        }
+        // A server configuration that opted into `leakPolicy: fallback` gets
+        // the machine's resolver after every configured one failed, not only
+        // when none was configured at all. This is the server install's case:
+        // the machine's resolver is always reachable from its own network.
+        if self.settings.leak_policy == LeakPolicy::Fallback {
+            match self.system_lookup(name, kind).await {
+                Ok(answer) if !answer.addresses.is_empty() => return Ok(answer),
+                Ok(answer) => {
+                    negative_ttl =
+                        Some(negative_ttl.map_or(answer.ttl, |previous| previous.min(answer.ttl)));
+                    last_error = Some(ResolveError::NoData(name.to_string()));
+                }
+                Err(error) => last_error = Some(error),
             }
         }
         Err(QueryFailure {
@@ -2157,7 +2208,11 @@ fn matches_pattern(pattern: &IpPattern, ip: IpAddr) -> bool {
     match pattern {
         IpPattern::Cidr(cidr) => cidr.contains(ip),
         IpPattern::Private => is_private(ip),
-        IpPattern::Geoip(_) => false,
+        // A country pattern needs the geo database, which this crate does
+        // not carry. Treating it as "no answer qualifies" dropped every
+        // response from a server that asked for one; a constraint we cannot
+        // evaluate must not turn into a total resolution failure.
+        IpPattern::Geoip(_) => true,
     }
 }
 

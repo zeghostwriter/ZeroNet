@@ -5,6 +5,7 @@
 //! (RESEARCH-01 §4).
 
 pub mod dns;
+pub mod iran;
 pub mod merge;
 pub mod model;
 pub mod presets;

@@ -20,8 +20,8 @@ use crate::db::{AppSettings, ConfigRecord, SubscriptionRecord};
 use crate::diagnostics::{Report, Status};
 use crate::effects::VisualEffects;
 use crate::evidence::Measurement;
-use crate::machine::Machine;
 use crate::interaction::{ComponentId, InteractionEngine};
+use crate::machine::Machine;
 use crate::modal::ModalState;
 use crate::ping::latency_bar;
 use crate::scrollbar::{self, ScrollTarget};
@@ -742,17 +742,42 @@ impl<'a> UiRenderer<'a> {
         // it can be spoken ("press seven"), written in a report, and matched
         // against the keymap's own digits.
         let items = [
-            (ActiveTab::Dashboard, ComponentId::NavDashboard, "01", "Dashboard"),
+            (
+                ActiveTab::Dashboard,
+                ComponentId::NavDashboard,
+                "01",
+                "Dashboard",
+            ),
             (
                 ActiveTab::Subscriptions,
                 ComponentId::NavSubscriptions,
                 "02",
                 "Subscriptions",
             ),
-            (ActiveTab::IpScanner, ComponentId::NavScanner, "03", "IP Scanner"),
-            (ActiveTab::Servers, ComponentId::NavServers, "04", "My server"),
-            (ActiveTab::Activity, ComponentId::NavActivity, "05", "Activity"),
-            (ActiveTab::Settings, ComponentId::NavSettings, "06", "Settings"),
+            (
+                ActiveTab::IpScanner,
+                ComponentId::NavScanner,
+                "03",
+                "IP Scanner",
+            ),
+            (
+                ActiveTab::Servers,
+                ComponentId::NavServers,
+                "04",
+                "My server",
+            ),
+            (
+                ActiveTab::Activity,
+                ComponentId::NavActivity,
+                "05",
+                "Activity",
+            ),
+            (
+                ActiveTab::Settings,
+                ComponentId::NavSettings,
+                "06",
+                "Settings",
+            ),
             (ActiveTab::Ledger, ComponentId::NavLedger, "07", "Ledger"),
             (
                 ActiveTab::Diagnostics,
@@ -846,13 +871,13 @@ impl<'a> UiRenderer<'a> {
                             _ => self.theme.accent,
                         }),
                     ),
-                    Span::styled(
-                        phase.label(),
-                        Style::default().fg(self.theme.text),
-                    ),
+                    Span::styled(phase.label(), Style::default().fg(self.theme.text)),
                 ]),
                 Line::styled(
-                    format!(" {}", truncate(listener, area.width.saturating_sub(4) as usize)),
+                    format!(
+                        " {}",
+                        truncate(listener, area.width.saturating_sub(4) as usize)
+                    ),
                     Style::default().fg(self.theme.muted),
                 ),
             ];
@@ -928,7 +953,9 @@ impl<'a> UiRenderer<'a> {
         let screen = Rect::new(0, 0, width, height);
         let body = Self::screen_chunks(screen)[1];
         let workspace = Self::body_chunks(body)[1];
-        let nodes = *Self::dashboard_chunks(workspace).last().unwrap_or(&workspace);
+        let nodes = *Self::dashboard_chunks(workspace)
+            .last()
+            .unwrap_or(&workspace);
         let table = Self::node_table_chunks(Self::node_panel_chunks(nodes)[0])[1];
         // Panel border top and bottom, then the column header row.
         (table.height.saturating_sub(2) as usize).saturating_sub(1)
@@ -2190,11 +2217,12 @@ impl<'a> UiRenderer<'a> {
             return;
         }
         let width = inner.width as usize;
-        let age = self
-            .ledger
-            .newest_age(self.now);
+        let age = self.ledger.newest_age(self.now);
         let as_of = match age {
-            Some(age) => format!("evidence as of {}", crate::tokens::Metric::age(age.as_secs())),
+            Some(age) => format!(
+                "evidence as of {}",
+                crate::tokens::Metric::age(age.as_secs())
+            ),
             None => "nothing measured yet".to_string(),
         };
         let mut lines = vec![
@@ -2226,7 +2254,9 @@ impl<'a> UiRenderer<'a> {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!(" {:<title_w$}", row.id.title()),
-                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(self.theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     truncate(&row.claimed, claim_w),
@@ -2296,11 +2326,15 @@ impl<'a> UiRenderer<'a> {
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!(" {} ", report.headline()),
-                        Style::default().fg(self.theme.text).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(self.theme.text)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        age.map(|age| format!("last run {} ago", crate::tokens::Metric::age(age.as_secs())))
-                            .unwrap_or_else(|| "no run time".into()),
+                        age.map(|age| {
+                            format!("last run {} ago", crate::tokens::Metric::age(age.as_secs()))
+                        })
+                        .unwrap_or_else(|| "no run time".into()),
                         Style::default().fg(self.theme.muted),
                     ),
                 ]));
@@ -2320,7 +2354,9 @@ impl<'a> UiRenderer<'a> {
                         ),
                         Span::styled(
                             format!("{:<14}", check.id.title()),
-                            Style::default().fg(self.theme.text).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(self.theme.text)
+                                .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             format!("{:<12}", check.status.label()),
@@ -2350,7 +2386,7 @@ impl<'a> UiRenderer<'a> {
         let Some(palette) = self.palette else {
             return;
         };
-        let width = screen.width.saturating_sub(8).min(72).max(36);
+        let width = screen.width.saturating_sub(8).clamp(36, 72);
         let rows = (palette.hits().len().min(10) as u16) + 5;
         let height = rows.min(screen.height.saturating_sub(4)).max(6);
         let area = Rect {
@@ -2411,9 +2447,7 @@ impl<'a> UiRenderer<'a> {
                 Style::default().fg(self.theme.text)
             };
             let shortcut_width = entry.shortcut.len().min(14);
-            let label_width = inner
-                .width
-                .saturating_sub(shortcut_width as u16 + 4) as usize;
+            let label_width = inner.width.saturating_sub(shortcut_width as u16 + 4) as usize;
             lines.push(Line::from(vec![
                 Span::styled(marker, Style::default().fg(self.theme.accent)),
                 Span::styled(format!(" {:<label_width$}", entry.label), style),

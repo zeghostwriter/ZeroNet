@@ -125,3 +125,108 @@ that a malformed document is still redacted by the text fallback.
   have left the no-network test guarantee.
 - The screenshots are text frames from the real renderer. They are not pixel
   screenshots, because the app is a terminal application.
+
+# Second pass: the desktop security surface (2026-12-05)
+
+Everything below was measured in this session on this machine. Where a command
+could not run, the text says so instead of reporting a number.
+
+## `zero-vpn`
+
+```
+cargo test -p zero-vpn          → 78 passed, 0 failed
+cargo test -p zero-vpn -- --ignored
+                                → 3 passed (live probes, see below)
+cargo clippy -p zero-vpn --all-targets --all-features -- -D warnings
+                                → clean
+cargo fmt -p zero-vpn -- --check → clean
+```
+
+The 78 tests cover: the provider contract exercised through `MockProvider`
+(including a scripted handshake failure that must not read as connected), the
+kill-switch state machine, the three firewall plans and the executor's refusal of
+a plan that does not fail closed, split-tunnel normalisation and the empty-list
+refusal, file-store permissions and path traversal, the three autostart files,
+Argon2id PIN hashing, leak verdicts, and the SOCKS/HTTP probe bytes checked
+against loopback fake proxies.
+
+## Live probe evidence
+
+`cargo test -p zero-vpn --lib -- --ignored --nocapture` dials the real endpoints.
+The run printed:
+
+```
+direct: Ok("<the machine's public IPv4>")
+tunneled: Err("the local proxy port 40245 is not answering: Connection refused")
+DNS: not checked — no resolver was observed: the probes compare exit addresses, not resolvers
+IPv6: pass — no IPv6 path exists from this machine: the direct connect failed
+      (a direct connect to [2606:4700:4700::1111]:443 failed: Network is unreachable)
+      and so did the tunnel (the local proxy port 1 is not answering: Connection refused)
+Public IP: not checked — the probe through the tunnel did not answer: the local proxy port 1
+      is not answering: Connection refused
+```
+
+The public address is evidence, not a fixture, and is redacted here because it
+belongs to this machine. The important reading is what did *not* happen: no row
+turned green from a probe that never answered.
+
+## `zeronet-tui`
+
+```
+cargo test -p zeronet-tui --lib db → 19 passed, 0 failed
+```
+
+That run used a test binary Cargo had already built; it is real output, but the
+target cannot be rebuilt in this working tree, and could not before this pass
+either. `cargo test -p zeronet-tui --lib --no-run` fails inside `zero-runtime` on
+`zero_config::PsiphonConfig`, `wg_stack::shared_owned` and
+`DirectPolicy::blocked_reply`, against uncommitted mid-refactor sources dated
+December 2. The failure is pre-existing and unrelated to the VPN work, and it is
+exactly why the leak probes live in `zero-vpn` (which builds and tests) instead
+of in the terminal crate: a probe with tests that cannot run proves nothing.
+
+## `zeronet-gui`
+
+```
+cargo build -p zeronet-gui      → success, 10 warnings
+cargo fmt -p zeronet-gui        → applied, then --check clean
+```
+
+The ten warnings are pre-existing: unused constants and helpers in `theme.rs`
+and `widgets.rs`, an unused method in `globe.rs`, and two needless-borrow lints
+(`globe.rs`, `screens.rs`). None comes from `security.rs` or the new leak panel.
+`cargo clippy -p zeronet-gui --all-targets -- -D warnings` stops in
+`zero-evasion` and `zero-config` on pre-existing lints in those crates, so it
+never reaches the window's own code; that limitation is stated rather than
+worked around.
+
+## Captures
+
+Fourteen frames, seven screens in both themes, each written by the window from
+its own framebuffer. Every run printed the logical size it drew:
+
+```
+capture: drew 1280x800 logical at 1.75x for docs/design/screens/<name>.png
+```
+
+A capture whose drawn size differs from the requested `--size` is refused:
+
+```
+capture: asked for 1440x900 but drew 1280x800 logical; not writing …   (exit 3)
+```
+
+That refusal exposed a real problem in the previous set of screenshots: this
+Wayland session pins the window at 1280x800 logical, so the files named
+1440x900 and 1920x1200 were 1280x800 layouts scaled up. They were deleted, and
+every file in `docs/design/screens/` is now the size in its name. Layouts wider
+or narrower than 1280x800 remain unverified in this environment.
+
+## What this pass did not verify
+
+- No tunnel, handshake, firewall rule, TUN device or elevated helper ran: this
+  machine has no `wg`, `nft` or `iptables`, no `CAP_NET_ADMIN`, and forbids
+  network namespaces.
+- Launch-at-login writes are unit-tested, not toggled in a running app.
+- Split-tunnel rules are modelled and stored, not applied by the engine.
+- The tray icon, global shortcut, OS keychain, WireGuard provider and the
+  daemon-backed provider adapter do not exist.

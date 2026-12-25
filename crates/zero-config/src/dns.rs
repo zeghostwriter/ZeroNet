@@ -127,6 +127,44 @@ impl ResolverEndpoint {
                 port: parsed.port_or_known_default()?,
             });
         }
+        // Xray's `+local` suffix selects its system resolver rather than the
+        // routed one. Zray's resolver is the local one today, so the suffix
+        // names the same transport here; accepting it keeps a config that
+        // uses the split from failing to parse at all.
+        if let Some(rest) = s.strip_prefix("udp+local://") {
+            let (addr, port) = split_addr_port(rest, 53)?;
+            return Some(ResolverEndpoint::Udp {
+                address: addr,
+                port,
+            });
+        }
+        if let Some(rest) = s.strip_prefix("tcp+local://") {
+            let (addr, port) = split_addr_port(rest, 53)?;
+            return Some(ResolverEndpoint::Tcp {
+                address: addr,
+                port,
+            });
+        }
+        if let Some(rest) = s.strip_prefix("tls+local://") {
+            let (addr, port) = split_addr_port(rest, 853)?;
+            return Some(ResolverEndpoint::Dot {
+                address: addr,
+                port,
+            });
+        }
+        if let Some(rest) = s.strip_prefix("https+local://") {
+            let parsed = url::Url::parse(&format!("https://{rest}")).ok()?;
+            let host = parsed.host_str()?;
+            return Some(ResolverEndpoint::Doh {
+                url: Arc::from(format!("https://{rest}")),
+                host: Arc::from(host),
+                port: parsed.port_or_known_default()?,
+            });
+        }
+        if let Some(rest) = s.strip_prefix("quic+local://") {
+            let (address, port) = split_addr_port(rest, 853)?;
+            return Some(ResolverEndpoint::Doq { address, port });
+        }
         if let Some(rest) = s.strip_prefix("tls://") {
             let (addr, port) = split_addr_port(rest, 853)?;
             return Some(ResolverEndpoint::Dot {

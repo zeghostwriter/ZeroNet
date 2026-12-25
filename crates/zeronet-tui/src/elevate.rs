@@ -1263,7 +1263,7 @@ fn which(program: &str) -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
-    const LINK: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@155.117.13.26:443?encryption=none&security=reality&sni=a.example&fp=chrome&type=tcp#Node";
+    const LINK: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.42:443?encryption=none&security=reality&sni=a.example&fp=chrome&type=tcp#Node";
 
     fn config_with_tun() -> String {
         serde_json::json!({
@@ -1280,7 +1280,7 @@ mod tests {
             ],
             "outbounds": [
                 {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [
-                    {"address": "155.117.13.26", "port": 443, "users": [{"id": "x"}]}
+                    {"address": "203.0.113.42", "port": 443, "users": [{"id": "x"}]}
                 ]}},
                 {"tag": "direct", "protocol": "freedom"}
             ]
@@ -1317,7 +1317,7 @@ mod tests {
         // Without this the tunnel routes its own transport into itself and
         // nothing moves at all.
         let request = request_from_config(&config_with_tun(), "/tmp/x.sock").unwrap();
-        assert_eq!(request.bypass_ips, vec!["155.117.13.26".to_string()]);
+        assert_eq!(request.bypass_ips, vec!["203.0.113.42".to_string()]);
     }
 
     #[test]
@@ -1339,7 +1339,7 @@ mod tests {
         })
         .to_string();
         let request = request_from_config(&config, "/tmp/x.sock").unwrap();
-        assert_eq!(request.bypass_ips, vec!["155.117.13.26".to_string()]);
+        assert_eq!(request.bypass_ips, vec!["203.0.113.42".to_string()]);
     }
 
     #[test]

@@ -30,13 +30,13 @@ impl Default for ManualProfileForm {
         Self {
             remark: "My Custom Node".into(),
             protocol_idx: 0, // vless
-            address: "155.117.13.26".into(),
+            address: "203.0.113.42".into(),
             port: 443,
-            uuid_or_password: "245abd35-7efa-4bc8-85d4-a04f3798329f".into(),
+            uuid_or_password: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d".into(),
             security_idx: 0, // reality
             sni: "www.googletagmanager.com".into(),
-            pbk: "F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY".into(),
-            sid: "7963d08380d47375".into(),
+            pbk: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA".into(),
+            sid: "0123456789abcdef".into(),
             flow_idx: 0,      // vision
             transport_idx: 0, // tcp
             ws_path: "/".into(),

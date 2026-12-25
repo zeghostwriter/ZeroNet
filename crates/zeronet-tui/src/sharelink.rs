@@ -462,7 +462,7 @@ pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    const AMNEZIA_LINK: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@155.117.13.26:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.googletagmanager.com&fp=chrome&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375&type=tcp&headerType=none#AmneziaVPN";
+    const AMNEZIA_LINK: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.42:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.googletagmanager.com&fp=chrome&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef&type=tcp&headerType=none#ExampleNode";
 
     /// A share link is a bearer credential, and the export directory is made
     /// next to the working directory the program was launched from — often
@@ -516,12 +516,12 @@ mod tests {
     #[test]
     fn an_imported_link_comes_back_verbatim() {
         let profile = imported_profile(AMNEZIA_LINK);
-        let share = share_uri(&profile, "AmneziaVPN").unwrap();
+        let share = share_uri(&profile, "ExampleNode").unwrap();
         assert!(share.verbatim);
-        assert!(share.uri.starts_with("vless://245abd35"));
+        assert!(share.uri.starts_with("vless://a1b2c3d4"));
         assert!(share
             .uri
-            .contains("pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY"));
+            .contains("pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"));
     }
 
     #[test]
@@ -530,7 +530,7 @@ mod tests {
         let share = share_uri(&profile, "My Node").unwrap();
         assert!(share.uri.ends_with("#My%20Node"), "got {}", share.uri);
         // Everything before the fragment is untouched.
-        assert!(share.uri.contains("sid=7963d08380d47375"));
+        assert!(share.uri.contains("sid=0123456789abcdef"));
     }
 
     #[test]
@@ -551,7 +551,7 @@ mod tests {
             );
         };
         assert_eq!(v.port, 443);
-        assert_eq!(v.address.to_string(), "155.117.13.26");
+        assert_eq!(v.address.to_string(), "203.0.113.42");
     }
 
     #[test]
@@ -561,8 +561,8 @@ mod tests {
         assert!(share.uri.contains("security=reality"));
         assert!(share
             .uri
-            .contains("pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY"));
-        assert!(share.uri.contains("sid=7963d08380d47375"));
+            .contains("pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"));
+        assert!(share.uri.contains("sid=0123456789abcdef"));
         assert!(share.uri.contains("sni=www.googletagmanager.com"));
         assert!(share.uri.contains("flow=xtls-rprx-vision"));
     }
@@ -625,7 +625,7 @@ mod tests {
                 "tag": "proxy",
                 "protocol": "vless",
                 "settings": {"address": "198.51.100.7", "port": 443,
-                    "id": "245abd35-7efa-4bc8-85d4-a04f3798329f",
+                    "id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
                     "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
                 "streamSettings": {"network": "grpc", "security": "tls",
                     "tlsSettings": {"serverName": "h.example"},
@@ -683,7 +683,7 @@ mod tests {
                 "protocol": "vless",
                 "settings": {"vnext": [{
                     "address": "2606:4700::1111", "port": 443,
-                    "users": [{"id": "245abd35-7efa-4bc8-85d4-a04f3798329f"}]
+                    "users": [{"id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"}]
                 }]}
             }]
         })

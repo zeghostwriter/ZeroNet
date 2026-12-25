@@ -176,7 +176,7 @@ where
                 .decapsulate_slice(&server_share.data[..1088])
                 .map_err(|_| malformed("invalid ML-KEM-768 server ciphertext"))?;
             let x25519 = x25519_dalek::x25519(
-                hello.keypair.secret,
+                hello.keypair.hybrid_secret,
                 server_share.data[1088..].try_into().unwrap(),
             );
             let mut shared = Vec::with_capacity(64);

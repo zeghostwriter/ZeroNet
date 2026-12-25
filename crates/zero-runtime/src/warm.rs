@@ -27,7 +27,8 @@
 //!   request.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::fmt::Write as _;
+use std::hash::Hasher;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -48,6 +49,11 @@ static NETWORK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn network_changed() {
     NETWORK_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Current network-change epoch counter.
+pub fn network_epoch() -> u64 {
+    NETWORK_EPOCH.load(Ordering::Acquire)
 }
 
 struct Carrier {
@@ -78,11 +84,20 @@ impl Default for WarmPool {
     }
 }
 
+struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// The pool key of an outbound: its whole compiled form, so two outbounds
 /// that differ in anything (address, SNI, fragmenting) never share a carrier.
 pub fn key(outbound: &zero_config::Outbound) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{outbound:?}").hash(&mut hasher);
+    let _ = write!(HashWriter(&mut hasher), "{outbound:?}");
     hasher.finish()
 }
 
@@ -259,5 +274,28 @@ mod tests {
         tokio::time::sleep(MAX_LIFETIME + Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn key_is_deterministic_and_sensitive_to_changes() {
+        let a = zero_config::Outbound {
+            tag: Arc::from("proxy"),
+            protocol: zero_config::OutboundProtocol::Freedom {
+                domain_strategy: zero_config::DomainStrategy::AsIs,
+            },
+            stream: zero_config::StreamSettings::default(),
+            mux: zero_config::MuxConfig::default(),
+        };
+        let mut b = a.clone();
+        assert_eq!(key(&a), key(&b));
+        b.tag = Arc::from("proxy-2");
+        assert_ne!(key(&a), key(&b));
+    }
+
+    #[test]
+    fn network_epoch_advances_on_change() {
+        let before = network_epoch();
+        network_changed();
+        assert!(network_epoch() > before);
     }
 }

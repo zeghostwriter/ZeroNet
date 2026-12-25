@@ -98,6 +98,9 @@ pub struct Check {
     pub ran_at: Option<Instant>,
 }
 
+/// A resolver callable: one name in, the resolver that answered (or an error) out.
+pub type DnsResolver<'a> = &'a dyn Fn(&str) -> Result<String, String>;
+
 /// Inputs the report is built from.
 #[derive(Clone)]
 pub struct Inputs<'a> {
@@ -109,7 +112,7 @@ pub struct Inputs<'a> {
     pub parse: &'a dyn Fn(&str) -> Result<String, String>,
     /// Resolves one name and returns the resolver that answered, or an error.
     /// `None` leaves the check unrun.
-    pub dns: Option<&'a dyn Fn(&str) -> Result<String, String>>,
+    pub dns: Option<DnsResolver<'a>>,
     pub dns_name: &'a str,
     /// Difference between this machine's clock and a reference, if one was
     /// fetched by an explicit action.
@@ -180,7 +183,7 @@ impl Report {
                 PortState::Denied => (
                     Status::Fail,
                     format!("binding 127.0.0.1:{port} was refused"),
-                    format!("Choose a port above 1023 in Settings, or grant the privilege."),
+"Choose a port above 1023 in Settings, or grant the privilege.".to_string(),
                 ),
             };
             checks.push(Check {
@@ -466,7 +469,7 @@ mod tests {
 
     fn inputs<'a>(
         parse: &'a dyn Fn(&str) -> Result<String, String>,
-        dns: Option<&'a dyn Fn(&str) -> Result<String, String>>,
+        dns: Option<DnsResolver<'a>>,
     ) -> Inputs<'a> {
         Inputs {
             socks_port: 0,
@@ -563,11 +566,7 @@ mod tests {
                 expected,
                 "skew {skew}"
             );
-            assert!(report
-                .get(CheckId::Clock)
-                .unwrap()
-                .detail
-                .contains("ms"));
+            assert!(report.get(CheckId::Clock).unwrap().detail.contains("ms"));
         }
     }
 

@@ -26,18 +26,16 @@ use std::sync::OnceLock;
 use rand::{rngs::OsRng, RngCore};
 
 const XRAY_MODERN_FINGERPRINTS: &[&str] = &[
-    "hellofirefox_120",
+    // Xray 26.11.19 narrowed this pool to the shapes that offer
+    // X25519MLKEM768 before the standalone X25519 share. A newer REALITY
+    // server refuses a ClientHello without that hybrid share and relays it to
+    // the decoy site, so drawing an older shape turns a working server into a
+    // silent failure. Keep this list aligned with Xray's `ModernFingerprints`.
     "hellofirefox_148",
-    "hellochrome_120",
     "hellochrome_131",
     "hellochrome_133",
     "hellochrome_155",
-    "helloios_13",
-    "helloios_14",
-    "helloedge_106",
     "hellosafari_26_3",
-    "hello360_11_0",
-    "helloqq_11_1",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -4717,6 +4715,12 @@ pub(crate) fn profile_shuffles_extensions(fingerprint: &str) -> bool {
 }
 
 /// The names `random` and `randomized` draw from.
+/// The Chrome 155 corpus entry, for callers that must compare a resolved name
+/// against it without exposing the whole profile table.
+pub(crate) fn chrome_155_profile() -> &'static UtlsClientHelloProfile {
+    &PROFILE_43
+}
+
 pub(crate) const MODERN_FINGERPRINT_NAMES: &[&str] = XRAY_MODERN_FINGERPRINTS;
 
 /// Whether a named corpus profile offers the classic X25519 key share.
@@ -4775,6 +4779,16 @@ pub fn draw_modern_fingerprint() -> &'static str {
     modern_fingerprint_at(u64::from_be_bytes(entropy))
 }
 
+/// The concrete corpus name `random` or `randomized` resolved to for this
+/// process, or `None` for an ordinary name.
+pub(crate) fn resolved_random_name(name: &str) -> Option<&'static str> {
+    match name {
+        "random" => Some(process_random_fingerprint()),
+        "randomized" => Some(process_randomized_fingerprint()),
+        _ => None,
+    }
+}
+
 /// Maps 64 bits of entropy onto the name table.
 ///
 /// Multiply-shift rather than `% len`: 11 divides neither 2^64 nor any power of
@@ -4789,14 +4803,15 @@ fn modern_fingerprint_at(entropy: u64) -> &'static str {
 
 /// Concrete shape behind a profile name.
 ///
-/// `chrome` and `hellochrome_auto` deliberately stay on Chrome 133. The pinned
-/// Xray oracle resolves those aliases to that shape, and the minimal REALITY
-/// hello in `tls13::hello` emits exactly its extension set. Naming
-/// `hellochrome_155` opts into the newer shape without breaking either.
+/// `chrome` and `hellochrome_auto` resolve to Chrome 155, which Xray made the
+/// default with the November 2026 uTLS fork. `hellochrome_133` stays available
+/// by name for a deployment pinned to the older shape. The minimal REALITY
+/// hello in `tls13::hello` is built independently and still carries the
+/// hybrid key share both shapes need.
 fn named_profile(fingerprint: &str) -> Option<&'static UtlsClientHelloProfile> {
     match fingerprint {
-        "chrome" => Some(&PROFILE_0),
-        "hellochrome_auto" => Some(&PROFILE_0),
+        "chrome" => Some(&PROFILE_43),
+        "hellochrome_auto" => Some(&PROFILE_43),
         "hellochrome_133" => Some(&PROFILE_0),
         "hellochrome_155" => Some(&PROFILE_43),
         "firefox" => Some(&PROFILE_1),
@@ -4920,22 +4935,30 @@ mod tests {
     }
 
     #[test]
-    fn the_default_chrome_alias_keeps_the_pinned_oracle_shape() {
+    fn the_default_chrome_alias_is_the_current_browser_shape() {
         let default = named_profile("chrome").unwrap();
-        let pinned = named_profile("hellochrome_133").unwrap();
-        assert!(
-            std::ptr::eq(default, pinned),
-            "the unqualified alias must keep the shape the pinned oracle sends"
-        );
-        assert!(
-            named_profile("hellochrome_auto")
-                .unwrap()
-                .signature_algorithms
-                == pinned.signature_algorithms
-        );
-        assert!(!std::ptr::eq(
+        assert!(std::ptr::eq(
             default,
             named_profile("hellochrome_155").unwrap()
         ));
+        assert!(std::ptr::eq(
+            named_profile("hellochrome_auto").unwrap(),
+            named_profile("hellochrome_155").unwrap()
+        ));
+        assert!(!std::ptr::eq(
+            default,
+            named_profile("hellochrome_133").unwrap()
+        ));
+    }
+
+    #[test]
+    fn every_random_draw_can_carry_reality() {
+        for name in MODERN_FINGERPRINT_NAMES {
+            let profile = named_profile(name).expect("modern name resolves");
+            assert!(
+                profile.key_shares.iter().any(|share| share.group == 0x11ec),
+                "{name} has no X25519MLKEM768 key share"
+            );
+        }
     }
 }

@@ -254,9 +254,7 @@ impl Ledger {
             measured: if observed.listener.is_some() {
                 traffic
             } else {
-                Measurement::NotChecked {
-                    action: "Connect",
-                }
+                Measurement::NotChecked { action: "Connect" }
             },
             proves: "How much this process moved through its own listener.",
             limits: "Counts the engine's view. Other programs on the machine are not included.",
@@ -272,7 +270,8 @@ impl Ledger {
                 action: "Run exit check",
             },
             proves: "Only an exit check can say where a request appears to come from.",
-            limits: "Even a passing check says where one request exited, not where every packet does.",
+            limits:
+                "Even a passing check says where one request exited, not where every packet does.",
         });
 
         rows.push(Row {
@@ -337,7 +336,8 @@ impl Ledger {
                 },
             },
             proves: "Whether this machine's clock is close to a reference clock.",
-            limits: "Clock skew breaks TLS validity checks; it says nothing about the tunnel itself.",
+            limits:
+                "Clock skew breaks TLS validity checks; it says nothing about the tunnel itself.",
         });
 
         rows.push(Row {

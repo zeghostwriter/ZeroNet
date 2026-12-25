@@ -721,7 +721,7 @@ mod tests {
         ] {
             assert!(is_private_ip(ip.parse().unwrap()), "{ip} should be private");
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "155.117.13.26"] {
+        for ip in ["8.8.8.8", "1.1.1.1", "93.184.216.34"] {
             assert!(!is_private_ip(ip.parse().unwrap()), "{ip} should be public");
         }
         assert!(is_private_ip("::1".parse().unwrap()));

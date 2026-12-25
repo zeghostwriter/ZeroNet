@@ -276,7 +276,7 @@ fn sample_configs() -> Vec<ConfigRecord> {
         config(
             1,
             "AmneziaVPN (VLESS-Reality)",
-            "155.117.13.26",
+            "203.0.113.42",
             443,
             Some(48.0),
         ),
@@ -373,7 +373,7 @@ fn duplicate_profile_names_are_disambiguated_by_endpoint() {
         "second duplicate not labelled"
     );
     assert!(
-        !frame.contains("155.117.13.26"),
+        !frame.contains("203.0.113.42"),
         "a unique name should not be cluttered with its host"
     );
 }
@@ -811,7 +811,7 @@ fn help_modal_text_never_exits_outline_when_scrolling() {
     );
 }
 
-const SHARE_LINK: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@155.117.13.26:443?encryption=none&security=reality&sni=example.com#Node";
+const SHARE_LINK: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.42:443?encryption=none&security=reality&sni=example.com#Node";
 
 fn share_dialog(profile: &str) -> ModalState {
     let code = zeronet_tui::qr::render(SHARE_LINK, zeronet_tui::qr::QrStyle::HalfBlock).unwrap();
@@ -835,7 +835,7 @@ fn the_share_dialog_puts_the_code_beside_the_link() {
     assert!(frame.contains('█'), "no QR modules drawn");
     assert!(frame.contains("share link"), "the link panel is missing");
     assert!(
-        frame.contains("vless://245abd35"),
+        frame.contains("vless://a1b2c3d4"),
         "the link text is missing"
     );
     assert!(frame.contains("Copy link"));
@@ -1838,7 +1838,7 @@ fn a_long_notification_is_shown_in_full() {
 fn an_unbreakable_link_still_wraps() {
     use zeronet_tui::ui::wrap_width;
 
-    let link = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@155.117.13.26:443?encryption=none";
+    let link = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@203.0.113.42:443?encryption=none";
     let lines = wrap_width(link, 20);
     assert!(lines.len() > 1, "a long link was not wrapped");
     assert!(
@@ -2151,7 +2151,6 @@ fn the_status_sweep_stays_over_the_text_it_reports_on() {
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
     let mut furthest = 0u16;
     let mut nearest = u16::MAX;
-    let pill_start = zeronet_tui::ui::SIDEBAR_WIDTH + 1;
     for _ in 0..40 {
         // 0.04 per tick, so forty ticks walk the phase right around.
         h.effects.advance_tick();
@@ -2202,7 +2201,6 @@ fn the_status_sweep_stays_inside_disconnected_status_bar() {
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
     let mut furthest = 0u16;
     let mut nearest = u16::MAX;
-    let pill_start = zeronet_tui::ui::SIDEBAR_WIDTH + 1;
     for _ in 0..40 {
         h.effects.advance_tick();
         terminal
@@ -2222,6 +2220,7 @@ fn the_status_sweep_stays_inside_disconnected_status_bar() {
 
     // " DISCONNECTED " is 14 cells wide, columns 25..=38.
     assert!(furthest > 0);
+    let pill_start = zeronet_tui::ui::SIDEBAR_WIDTH + 1;
     assert!(
         nearest >= pill_start,
         "the status sweep reached column {nearest}, spilling into the space before the pill"
@@ -3812,7 +3811,10 @@ fn the_palette_is_searchable_and_names_its_chords() {
     }
     h.palette = Some(palette);
     let frame = h.draw(120, 40);
-    assert!(frame.contains("Ctrl+K"), "the palette must be findable by chord");
+    assert!(
+        frame.contains("Ctrl+K"),
+        "the palette must be findable by chord"
+    );
 }
 
 #[test]
@@ -3820,9 +3822,21 @@ fn the_sidebar_is_numbered_and_names_every_screen() {
     let mut h = Harness::new();
     let frame = h.draw(140, 44);
     for number in ["01", "02", "03", "04", "05", "06", "07", "08"] {
-        assert!(frame.contains(number), "sidebar is missing {number}:\n{frame}");
+        assert!(
+            frame.contains(number),
+            "sidebar is missing {number}:\n{frame}"
+        );
     }
-    for name in ["Dashboard", "Subscriptions", "IP Scanner", "My server", "Activity", "Settings", "Ledger", "Diagnostics"] {
+    for name in [
+        "Dashboard",
+        "Subscriptions",
+        "IP Scanner",
+        "My server",
+        "Activity",
+        "Settings",
+        "Ledger",
+        "Diagnostics",
+    ] {
         assert!(frame.contains(name), "sidebar is missing {name}");
     }
 }

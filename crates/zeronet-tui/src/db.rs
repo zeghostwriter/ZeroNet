@@ -204,6 +204,32 @@ pub struct AppSettings {
     /// anything else as "never asked" so a hand-edited file cannot opt
     /// someone in silently.
     pub warp_consent: String,
+
+    // ------------------------------------------------- desktop security (GUI)
+    /// Keep the network blocked while the tunnel is down. On by default: a VPN
+    /// that leaks during a drop is worse than one that is briefly offline.
+    pub kill_switch: bool,
+    /// `off`, `allow` or `deny`; see `zero_vpn::SplitMode`.
+    pub split_tunnel_mode: String,
+    /// The split-tunnel list, as a JSON array of application matchers.
+    pub split_tunnel_apps: String,
+    /// Networks where the tunnel is not brought up by itself, as a JSON array
+    /// of CIDR strings (and SSIDs on systems that know their Wi-Fi name).
+    pub trusted_networks: String,
+    /// Connect as soon as the window opens, when a profile is active.
+    pub auto_connect: bool,
+    /// Register the app to start with the user's session.
+    pub launch_at_login: bool,
+    /// Minutes of inactivity before sensitive screens lock. 0 is never.
+    pub auto_lock_minutes: u32,
+    /// Salted hash of the local lock PIN. Empty until a PIN is set.
+    pub lock_pin_hash: String,
+    /// The first-launch explanation has been seen.
+    pub onboarding_done: bool,
+    /// Desktop UI layout style (`"zeronet"` or `"v2rayn"`).
+    pub ui_style: String,
+    /// Desktop connect visual style (`"wireframe"`, `"ink"`, or `"orb"`).
+    pub globe_style: String,
 }
 
 impl Default for AppSettings {
@@ -272,6 +298,17 @@ impl Default for AppSettings {
             finder_keep: 40,
             lan_password: String::new(),
             warp_consent: String::new(),
+            kill_switch: true,
+            split_tunnel_mode: "off".into(),
+            split_tunnel_apps: String::new(),
+            trusted_networks: String::new(),
+            auto_connect: false,
+            launch_at_login: false,
+            auto_lock_minutes: 10,
+            lock_pin_hash: String::new(),
+            onboarding_done: false,
+            ui_style: "zeronet".into(),
+            globe_style: "wireframe".into(),
         }
     }
 }
@@ -682,6 +719,33 @@ impl Database {
                     // anything, and `Consent::parse` turns all of it into one
                     // of the three — anything it does not recognise becomes
                     // "never asked", which asks again instead of agreeing.
+                    "kill_switch" => settings.kill_switch = truthy(&item.1),
+                    "split_tunnel_mode" => settings.split_tunnel_mode = item.1,
+                    "split_tunnel_apps" => settings.split_tunnel_apps = item.1,
+                    "trusted_networks" => settings.trusted_networks = item.1,
+                    "auto_connect" => settings.auto_connect = truthy(&item.1),
+                    "launch_at_login" => settings.launch_at_login = truthy(&item.1),
+                    "auto_lock_minutes" => {
+                        if let Ok(v) = item.1.parse() {
+                            settings.auto_lock_minutes = v;
+                        }
+                    }
+                    "lock_pin_hash" => settings.lock_pin_hash = item.1,
+                    "onboarding_done" => settings.onboarding_done = truthy(&item.1),
+                    "ui_style" => {
+                        settings.ui_style = if item.1 == "v2rayn" {
+                            "v2rayn".into()
+                        } else {
+                            "zeronet".into()
+                        }
+                    }
+                    "globe_style" => {
+                        settings.globe_style = match item.1.as_str() {
+                            "ink" => "ink".into(),
+                            "orb" => "orb".into(),
+                            _ => "wireframe".into(),
+                        }
+                    }
                     "warp_consent" => {
                         settings.warp_consent = crate::warp_bootstrap::Consent::parse(&item.1)
                             .as_str()
@@ -847,6 +911,26 @@ impl Database {
             ("finder_keep", &settings.finder_keep.to_string()),
             ("lan_credential", &settings.lan_password),
             ("warp_consent", &settings.warp_consent),
+            ("kill_switch", if settings.kill_switch { "1" } else { "0" }),
+            ("split_tunnel_mode", &settings.split_tunnel_mode),
+            ("split_tunnel_apps", &settings.split_tunnel_apps),
+            ("trusted_networks", &settings.trusted_networks),
+            (
+                "auto_connect",
+                if settings.auto_connect { "1" } else { "0" },
+            ),
+            (
+                "launch_at_login",
+                if settings.launch_at_login { "1" } else { "0" },
+            ),
+            ("auto_lock_minutes", &settings.auto_lock_minutes.to_string()),
+            ("lock_pin_hash", &settings.lock_pin_hash),
+            (
+                "onboarding_done",
+                if settings.onboarding_done { "1" } else { "0" },
+            ),
+            ("ui_style", &settings.ui_style),
+            ("globe_style", &settings.globe_style),
         ];
 
         for (k, v) in pairs {
@@ -1523,6 +1607,17 @@ mod tests {
             finder_keep: 12,
             lan_password: "lan-secret".into(),
             warp_consent: "on".into(),
+            kill_switch: false,
+            split_tunnel_mode: "deny".into(),
+            split_tunnel_apps: r#"["/usr/bin/steam"]"#.into(),
+            trusted_networks: r#"["192.168.0.0/16"]"#.into(),
+            auto_connect: true,
+            launch_at_login: true,
+            auto_lock_minutes: 30,
+            lock_pin_hash: "0011aabb:ffeeddcc".into(),
+            onboarding_done: true,
+            ui_style: "v2rayn".into(),
+            globe_style: "ink".into(),
         }
     }
 

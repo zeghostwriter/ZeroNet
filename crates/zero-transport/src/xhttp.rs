@@ -352,7 +352,13 @@ pub async fn accept_packet_up(
             hub.sessions.lock().await.remove(&session);
         });
         Ok(Some(zero_core::boxed(app)))
-    } else if method == "POST" && !chunked {
+    } else if (method == "POST" || method == "OPTIONS") && !chunked {
+        // An OPTIONS request with a fixed-length body is an uplink sent with
+        // `uplinkHTTPMethod: "OPTIONS"`; a CORS preflight has no body and
+        // no Content-Length, so it falls through below.
+        if method == "OPTIONS" && content_length(&head).is_none() {
+            return Err("XHTTP OPTIONS preflight has no body".into());
+        }
         let session = packet_session_from_path(target, &config.path)
             .ok_or_else(|| "XHTTP packet-up POST has no valid session path".to_string())?;
         let length = content_length(&head)
@@ -404,7 +410,13 @@ async fn h2_packet_request(
 ) -> Result<Option<BoxStream>, String> {
     let path = request.uri().path().to_owned();
     let is_get = request.method() == http::Method::GET;
-    let is_post = request.method() == http::Method::POST;
+    // An OPTIONS with `Access-Control-Request-Method` is a browser preflight;
+    // without it, Xray treats OPTIONS as an uplink method.
+    let is_post = request.method() == http::Method::POST
+        || (request.method() == http::Method::OPTIONS
+            && !request
+                .headers()
+                .contains_key("access-control-request-method"));
     if !is_get && !is_post {
         return Err("XHTTP H2 packet request must be GET or POST".into());
     }
@@ -1996,7 +2008,12 @@ pub async fn accept_packet_up_h3(
             hub.sessions.lock().await.remove(&session);
         });
         Ok(Some(zero_core::boxed(app)))
-    } else if request.method() == http::Method::POST {
+    } else if request.method() == http::Method::POST
+        || (request.method() == http::Method::OPTIONS
+            && !request
+                .headers()
+                .contains_key("access-control-request-method"))
+    {
         let session = packet_session_from_path(path, &config.path)
             .ok_or_else(|| "XHTTP HTTP/3 packet POST has no valid session path".to_string())?;
         let sequence = packet_sequence_from_path(path, &config.path)
@@ -2911,20 +2928,9 @@ async fn h3_connect(
     let mut endpoint = crate::relay::protected_client_endpoint(bind)
         .map_err(|error| format!("{label} endpoint: {error}"))?;
     endpoint.set_default_client_config(client_config);
-    let mut last_error = None;
-    for address in addrs {
-        match endpoint.connect(*address, &tls.server_name) {
-            Ok(connecting) => match connecting.await {
-                Ok(connection) => return Ok((endpoint, connection)),
-                Err(error) => last_error = Some(error.to_string()),
-            },
-            Err(error) => last_error = Some(error.to_string()),
-        }
-    }
-    Err(format!(
-        "{label} connect failed: {}",
-        last_error.unwrap_or_else(|| "no candidate succeeded".into())
-    ))
+    let connection =
+        crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, label).await?;
+    Ok((endpoint, connection))
 }
 
 /// Run an HTTP/3 client's request work alongside its connection driver.

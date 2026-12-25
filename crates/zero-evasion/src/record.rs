@@ -44,13 +44,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::urgent::RecordVersion;
 
-/// The version written into the first record's header.
-const VERSION: [u8; 2] = [0x03, 0x04];
 /// Bytes of the stream that matter: the type and the two version bytes.
 const HEADER: usize = 3;
 
 /// A stream whose first write, when it starts a TLS handshake record, goes
-/// out with [`VERSION`] in the record header (see the module text).
+/// out with 0x0304 in the record header (see the module text).
 pub struct RecordVersionStream<S> {
     inner: S,
     /// How many bytes of the stream have been written, counted until the
@@ -69,8 +67,6 @@ impl<S> RecordVersionStream<S> {
         self.inner
     }
 }
-
-
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for RecordVersionStream<S> {
     fn poll_write(

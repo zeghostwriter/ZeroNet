@@ -352,11 +352,13 @@ async fn open(
         WarpRoute::WireGuard | WarpRoute::Auto => {
             let peer = wireguard_peer.ok_or("WireGuard peer has no address")?;
             let params = crate::outbound::wireguard_stack_params(config);
-            let stack = wg_stack::shared(peer, params.clone())?;
+            let (stack, created) = wg_stack::shared_owned(peer, params.clone())?;
             Ok((
                 stack,
                 Release {
-                    tunnel: Some((peer, params)),
+                    // Only the call that started the tunnel may stop it; a
+                    // probe that borrowed a shared one must leave it running.
+                    tunnel: created.then_some((peer, params)),
                 },
             ))
         }

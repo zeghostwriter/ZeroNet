@@ -248,10 +248,14 @@ async fn connect_authenticated_with(
     let mut connection = None;
     // Resolves to whether the server took the early data, when there was any.
     let mut zero_rtt = None;
+    let local_v6 = endpoint.local_addr().ok().map(|address| address.is_ipv6());
     for address in addrs {
+        if local_v6.is_some_and(|v6| v6 != address.is_ipv6()) {
+            continue;
+        }
         match endpoint.connect(*address, &tls.server_name) {
             Ok(connecting) => {
-                let connecting = if early {
+                if early {
                     match connecting.into_0rtt() {
                         Ok((value, accepted)) => {
                             zero_rtt = Some(accepted);
@@ -259,17 +263,33 @@ async fn connect_authenticated_with(
                             break;
                         }
                         // No ticket (yet): an ordinary handshake.
-                        Err(connecting) => connecting,
+                        Err(connecting) => {
+                            match tokio::time::timeout(
+                                crate::relay::QUIC_HANDSHAKE_TIMEOUT,
+                                connecting,
+                            )
+                            .await
+                            {
+                                Ok(Ok(value)) => {
+                                    connection = Some(value);
+                                    break;
+                                }
+                                Ok(Err(error)) => last_error = Some(error.to_string()),
+                                Err(_) => last_error = Some("handshake timed out".to_string()),
+                            }
+                        }
                     }
                 } else {
-                    connecting
-                };
-                match connecting.await {
-                    Ok(value) => {
-                        connection = Some(value);
-                        break;
+                    match tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, connecting)
+                        .await
+                    {
+                        Ok(Ok(value)) => {
+                            connection = Some(value);
+                            break;
+                        }
+                        Ok(Err(error)) => last_error = Some(error.to_string()),
+                        Err(_) => last_error = Some("handshake timed out".to_string()),
                     }
-                    Err(error) => last_error = Some(error.to_string()),
                 }
             }
             Err(error) => last_error = Some(error.to_string()),
@@ -281,11 +301,22 @@ async fn connect_authenticated_with(
             last_error.unwrap_or_else(|| "no candidate succeeded".into())
         )
     })?;
-    let result = authenticate_client(&connection, password, shape).await;
+    // Authentication is a request/response over the new connection. A stale
+    // 0-RTT ticket to a dead server otherwise sits here until the outer setup
+    // deadline, turning a fast failure into a 30 s stall.
+    let result = tokio::time::timeout(
+        crate::relay::QUIC_HANDSHAKE_TIMEOUT * 2,
+        authenticate_client(&connection, password, shape),
+    )
+    .await
+    .map_err(|_| "Hysteria2 authentication timed out".to_string())?;
     if let Some(accepted) = zero_rtt {
         // The authentication went out as early data; it only counts if the
         // server took it. Rejected, the streams it used are gone.
-        if !accepted.await {
+        let accepted = tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, accepted)
+            .await
+            .unwrap_or(false);
+        if !accepted {
             connection.close(0u32.into(), b"0-RTT rejected");
             return Err(format!("Hysteria2 {ZERO_RTT_REJECTED}"));
         }
@@ -515,26 +546,36 @@ pub async fn connect(
     header.extend_from_slice(&encode_varint(target.len() as u64)?);
     header.extend_from_slice(target);
     header.extend_from_slice(&encode_varint(0)?);
-    send.write_all(&header)
+    // A pooled connection can be silently dead (NAT rebind, network change)
+    // while `open_bi` still succeeds locally. Bound the request/status
+    // exchange so the caller fails in seconds and re-dials, instead of waiting
+    // for the runtime's 30 s setup deadline.
+    let exchange = async {
+        send.write_all(&header)
+            .await
+            .map_err(|error| format!("Hysteria2 TCP request: {error}"))?;
+        let status = read_byte(&mut recv).await?;
+        let message_len = read_varint(&mut recv).await?;
+        if message_len > 4096 {
+            return Err("Hysteria2 response message is too large".to_string());
+        }
+        let mut message = vec![0u8; message_len as usize];
+        recv.read_exact(&mut message)
+            .await
+            .map_err(|error| format!("Hysteria2 response message: {error}"))?;
+        let padding_len = read_varint(&mut recv).await?;
+        if padding_len > 4096 {
+            return Err("Hysteria2 response padding is too large".to_string());
+        }
+        let mut padding = vec![0u8; padding_len as usize];
+        recv.read_exact(&mut padding)
+            .await
+            .map_err(|error| format!("Hysteria2 response padding: {error}"))?;
+        Ok::<_, String>((status, message))
+    };
+    let (status, message) = tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, exchange)
         .await
-        .map_err(|error| format!("Hysteria2 TCP request: {error}"))?;
-    let status = read_byte(&mut recv).await?;
-    let message_len = read_varint(&mut recv).await?;
-    if message_len > 4096 {
-        return Err("Hysteria2 response message is too large".into());
-    }
-    let mut message = vec![0u8; message_len as usize];
-    recv.read_exact(&mut message)
-        .await
-        .map_err(|error| format!("Hysteria2 response message: {error}"))?;
-    let padding_len = read_varint(&mut recv).await?;
-    if padding_len > 4096 {
-        return Err("Hysteria2 response padding is too large".into());
-    }
-    let mut padding = vec![0u8; padding_len as usize];
-    recv.read_exact(&mut padding)
-        .await
-        .map_err(|error| format!("Hysteria2 response padding: {error}"))?;
+        .map_err(|_| "Hysteria2 TCP request timed out".to_string())??;
     if status != 0 {
         return Err(format!(
             "Hysteria2 TCP request rejected: {}",

@@ -152,6 +152,9 @@ pub struct WgStackParams {
     pub addresses: Vec<IpAddr>,
     pub persistent_keepalive: Option<u16>,
     pub obfuscation: AmneziaParams,
+    /// Optional AmneziaWG 2.0 Custom Protocol Signature (`I1`–`I5`) packets sent
+    /// ahead of handshake initiation.
+    pub cps: amnezia::CpsChain,
     /// The three "reserved" bytes of every WireGuard message, which
     /// Cloudflare WARP uses as a client id. Zero for ordinary WireGuard.
     pub reserved: [u8; 3],
@@ -421,14 +424,23 @@ static SHARED: std::sync::LazyLock<StdMutex<Vec<(SocketAddr, WgStackParams, WgSt
 /// The running tunnel to `peer` with `params`, started if there is none (or
 /// the last one shut down).
 pub fn shared(peer: SocketAddr, params: WgStackParams) -> Result<WgStack, String> {
+    shared_owned(peer, params).map(|(stack, _)| stack)
+}
+
+/// [`shared`], also reporting whether this call started the tunnel.
+///
+/// A caller that merely borrowed someone else's tunnel must never release it
+/// on failure: the peer keeps one handshake, so tearing a shared device down
+/// while another outbound uses it makes both sessions reset each other.
+pub fn shared_owned(peer: SocketAddr, params: WgStackParams) -> Result<(WgStack, bool), String> {
     let mut tunnels = lock(&SHARED);
     tunnels.retain(|(_, _, stack)| stack.is_alive());
     if let Some((_, _, stack)) = tunnels.iter().find(|(p, q, _)| *p == peer && *q == params) {
-        return Ok(stack.clone());
+        return Ok((stack.clone(), false));
     }
     let stack = WgStack::start(peer, params.clone())?;
     tunnels.push((peer, params, stack.clone()));
-    Ok(stack)
+    Ok((stack, true))
 }
 
 /// Stop sharing the tunnel to `peer` with `params`. Its driver ends once the
@@ -811,6 +823,7 @@ struct WgLink {
     /// go out without re-encoding, and the reserved bytes apply.
     plain: bool,
     rng: rand::rngs::StdRng,
+    cps_counter: u32,
     /// Reused buffers: WireGuard output, decrypted input, and network input.
     out: Vec<u8>,
     clear: Vec<u8>,
@@ -862,6 +875,7 @@ impl WgLink {
             params,
             plain,
             rng: rand::rngs::StdRng::from_entropy(),
+            cps_counter: 0,
             out: vec![0u8; NETWORK_BUFFER],
             clear: vec![0u8; NETWORK_BUFFER],
             network: vec![0u8; NETWORK_BUFFER],
@@ -1375,8 +1389,12 @@ impl WgLink {
     }
 
     async fn send(&mut self, packet: &mut [u8]) {
+        let is_init = amnezia::packet_kind(packet) == Some(amnezia::PacketKind::HandshakeInit);
         let result = if self.plain {
-            if amnezia::packet_kind(packet) == Some(amnezia::PacketKind::HandshakeInit) {
+            if is_init {
+                for sig in self.params.cps.emit(&mut self.rng, &mut self.cps_counter) {
+                    let _ = self.wire.send_to(&sig, self.peer).await;
+                }
                 if let Ok(junk) = amnezia::junk_packets(self.params.obfuscation, &mut self.rng) {
                     for junk in junk {
                         let _ = self.wire.send_to(&junk, self.peer).await;
@@ -1396,7 +1414,10 @@ impl WgLink {
         } else {
             match amnezia::encode_packet(self.params.obfuscation, packet, &mut self.rng) {
                 Ok(encoded) => {
-                    if amnezia::packet_kind(packet) == Some(amnezia::PacketKind::HandshakeInit) {
+                    if is_init {
+                        for sig in self.params.cps.emit(&mut self.rng, &mut self.cps_counter) {
+                            let _ = self.wire.send_to(&sig, self.peer).await;
+                        }
                         if let Ok(junk) =
                             amnezia::junk_packets(self.params.obfuscation, &mut self.rng)
                         {
@@ -1664,6 +1685,7 @@ mod tests {
                 junk_size: amnezia::RangeU16 { min: 40, max: 70 },
                 ..AmneziaParams::default()
             },
+            cps: amnezia::CpsChain::default(),
             reserved,
             dns: "10.9.0.1:53".parse().unwrap(),
         }

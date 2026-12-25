@@ -283,6 +283,9 @@ const MAX_CHAIN: usize = 4;
 /// beside it (`Server::connect_balanced`). Above the handshake of a healthy
 /// server over a slow international path, well below the connect timeout.
 const HEDGE_AFTER: Duration = Duration::from_millis(3000);
+/// How many extra balancer members one session may try after the first two
+/// (the primary and its hedge) have failed.
+const BALANCER_EXTRA_TRIES: usize = 2;
 
 /// How many datagrams one UDP ingress may have in flight at once. Each one
 /// waits up to the exchange deadline for its answer, so the ingress must not
@@ -1243,6 +1246,10 @@ impl Server {
                 "no supported inbound to listen on",
             ));
         }
+
+        // Pre-warm the primary proxy carrier right as listeners come up so
+        // the first user connection skips the cold handshake round trips.
+        self.prewarm_primary();
 
         // Every listener above is bound before its accept loop is spawned, so
         // reaching here means the server is accepting.
@@ -5179,6 +5186,25 @@ impl Server {
         Ok(chain)
     }
 
+    /// Pre-warm at most one carrier for the primary warmable proxy outbound.
+    pub(crate) fn prewarm_primary(&self) {
+        let cfg = self.config();
+        for outbound in cfg.outbounds.iter() {
+            if matches!(
+                outbound.protocol,
+                OutboundProtocol::Freedom { .. }
+                    | OutboundProtocol::Blackhole { .. }
+                    | OutboundProtocol::Dns { .. }
+            ) {
+                continue;
+            }
+            if outbound::warmable(outbound) {
+                self.prepare_carrier(outbound, crate::warm::key(outbound));
+                break;
+            }
+        }
+    }
+
     /// Prepare the next connection for `outbound` in the background, unless
     /// one is ready or on its way, or the pool is full.
     fn prepare_carrier(&self, outbound: &zero_config::Outbound, key: u64) {
@@ -5368,6 +5394,12 @@ impl Server {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .record_failure(&ob.tag);
         };
+        let note_success = |ob: &zero_config::Outbound| {
+            self.health
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_alive(&ob.tag);
+        };
         // The first member gets HEDGE_AFTER to connect on its own.
         let early = tokio::select! {
             result = &mut attempt_a => Some(result),
@@ -5377,7 +5409,12 @@ impl Server {
         let mut second_error = None;
         let a_done = early.is_some();
         match early {
-            Some(Ok(connected)) => return Ok(connected.map(|stream| (first, stream))),
+            Some(Ok(connected)) => {
+                if connected.is_some() {
+                    note_success(&first);
+                }
+                return Ok(connected.map(|stream| (first, stream)));
+            }
             Some(Err(error)) => {
                 note_failure(&first, &error);
                 second_error = Some(error);
@@ -5402,7 +5439,12 @@ impl Server {
         while a_open || b_open {
             tokio::select! {
                 result = &mut attempt_a, if a_open => match result {
-                    Ok(connected) => return Ok(connected.map(|stream| (first, stream))),
+                    Ok(connected) => {
+                        if connected.is_some() {
+                            note_success(&first);
+                        }
+                        return Ok(connected.map(|stream| (first, stream)));
+                    }
                     Err(error) => {
                         note_failure(&first, &error);
                         a_open = false;
@@ -5410,13 +5452,42 @@ impl Server {
                     }
                 },
                 result = &mut attempt_b, if b_open => match result {
-                    Ok(connected) => return Ok(connected.map(|stream| (second, stream))),
+                    Ok(connected) => {
+                        if connected.is_some() {
+                            note_success(&second);
+                        }
+                        return Ok(connected.map(|stream| (second, stream)));
+                    }
                     Err(error) => {
                         note_failure(&second, &error);
                         b_open = false;
                         last_error = error;
                     }
                 },
+            }
+        }
+        // Both in-flight attempts are done. A least-ping balancer with no
+        // measurements puts `plain` first, which on a filtered network is the
+        // variant most likely to be dead; trying only one alternate turned the
+        // user's first few connects into failures even though an urgent or
+        // record variant in the same group works. Walk the remaining members
+        // within this session.
+        for _ in 0..BALANCER_EXTRA_TRIES {
+            let Some(next) = self.pick_outbound_skipping(tag, &skip) else {
+                break;
+            };
+            skip.push(next.tag.clone());
+            match start(next.clone()).await {
+                Ok(connected) => {
+                    if connected.is_some() {
+                        note_success(&next);
+                    }
+                    return Ok(connected.map(|stream| (next, stream)));
+                }
+                Err(error) => {
+                    note_failure(&next, &error);
+                    last_error = error;
+                }
             }
         }
         Err(last_error)
@@ -5478,6 +5549,7 @@ impl Server {
             | OutboundProtocol::Vmess(_)
             | OutboundProtocol::AnyTls(_)
             | OutboundProtocol::Socks(_)
+            | OutboundProtocol::Psiphon(_)
             | OutboundProtocol::Tor(_)
             | OutboundProtocol::MasterDns(_)
             | OutboundProtocol::Tide(_)
@@ -7278,6 +7350,7 @@ fn replace_outbound_endpoint(outbound: &mut zero_config::Outbound, address: Addr
         // own client (often loopback), not a CDN edge, so it is left alone too.
         OutboundProtocol::AmneziaWireguard(_)
         | OutboundProtocol::Socks(_)
+        | OutboundProtocol::Psiphon(_)
         | OutboundProtocol::Tor(_)
         | OutboundProtocol::MasterDns(_)
         | OutboundProtocol::Freedom { .. }
@@ -8759,5 +8832,67 @@ mod tun_state_tests {
         assert!(!stats.tun_lost());
         stats.tun.store(TUN_LOST, Ordering::Relaxed);
         assert!(stats.tun_lost());
+    }
+
+    #[tokio::test]
+    async fn prewarm_primary_skips_non_warmable_and_is_bounded_to_one() {
+        let direct_only = serde_json::json!({
+            "inbounds": [{"tag": "socks", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"}
+            ]
+        });
+        let (gen1, _) =
+            zero_config::compile_config(&direct_only, zero_core::GenerationId(1)).unwrap();
+        let server1 = Server::new(ServerConfig {
+            config: Arc::clone(&gen1.config),
+            generation: gen1.id,
+        });
+        server1.prewarm_primary();
+        assert_eq!(server1.warm.held(), 0);
+
+        let with_warmable = serde_json::json!({
+            "inbounds": [{"tag": "socks", "listen": "127.0.0.1", "port": 1080, "protocol": "socks"}],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {
+                    "tag": "ws-a",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 1,
+                        "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "wsSettings": {"path": "/a"},
+                        "security": "tls"
+                    }
+                },
+                {
+                    "tag": "ws-b",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 2,
+                        "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "wsSettings": {"path": "/b"},
+                        "security": "tls"
+                    }
+                }
+            ]
+        });
+        let (gen2, _) =
+            zero_config::compile_config(&with_warmable, zero_core::GenerationId(2)).unwrap();
+        let server2 = Server::new(ServerConfig {
+            config: Arc::clone(&gen2.config),
+            generation: gen2.id,
+        });
+        server2.prewarm_primary();
+        assert!(server2.warm.held() <= 1);
     }
 }

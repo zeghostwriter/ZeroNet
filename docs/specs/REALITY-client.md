@@ -877,10 +877,13 @@ connection (optionally after mimicking some browsing traffic) and retry.
   beyond these three bytes. Xray embeds its real core version (`core.Version_x/y/z`,
   `XC/reality.go:143-145`). sing-box embeds the constant `1.8.1` (`SB/reality_client.go:186-188`)
   — which would **fail** a server gated at `minClientVer=26.3.27` (1 < 26).
-* **Recommendation for our client**: embed `[26, 3, 27]` (or our emulated Xray version if
-  ≥ 26.3.27) with reserved byte 0, so we pass any `minClientVer` gate that targets
-  Xray ≥ v26.3.27, and set the timestamp from a clock we keep within ±`maxTimeDiff`
-  (enable NTP or derive from responses; default servers don't check time).
+* **Recommendation for our client**: embed the emulated Xray version — currently
+  `[26, 11, 9]`, the release whose client and REALITY behaviour this build matches —
+  with reserved byte 0, so we pass any `minClientVer` gate up to that release, and set
+  the timestamp from a clock we keep within ±`maxTimeDiff` (enable NTP or derive from
+  responses; default servers don't check time). Claiming `[26, 3, 27]` is enough for
+  the historical default but fails a deployment that raised its gate after the
+  Xray 26.9.9 hybrid-KEM change.
 
 **Config encodings recap** (for share-links / UI parity):
 `publicKey`/`password` = base64 **RawURL** (no padding), 32 B; `shortId` = hex ≤ 16 chars

@@ -132,6 +132,9 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         // `socks5h` is curl's spelling for "let the proxy resolve names",
         // which is the only way this outbound works.
         "socks" | "socks5" | "socks5h" => parse_socks(rest),
+        // Aether is a Psiphon distribution; both expose the same local
+        // SOCKS5 listener, so both schemes name the same outbound.
+        "psiphon" | "aether" => parse_psiphon(rest),
         "masterdns" => parse_masterdns(rest),
         // `tor://#name`: Tor with its defaults. Bridges do not fit a link
         // sensibly (they carry spaces and certificates), so they live in JSON.
@@ -155,7 +158,7 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         "hysteria2" | "hy2" => parse_hysteria2(rest),
         "tuic" => parse_tuic(rest),
         "juicity" => parse_juicity(rest),
-        "wireguard" | "wg" => parse_wireguard(rest),
+        "wireguard" | "wg" | "amneziawg" | "awg" => parse_wireguard(rest),
         "warp" => parse_warp_link(rest),
         "direct" => parse_direct(rest),
         _ => Err(format!("unsupported share link scheme {scheme:?}")),
@@ -589,6 +592,87 @@ fn parse_socks(rest: &str) -> Result<ShareLink, String> {
     })
 }
 
+/// `psiphon://`, `psiphon://1080`, `psiphon://127.0.0.1:1080#name`, or
+/// `psiphon://user:pass@127.0.0.1:1080#name` (and the same with `aether://`).
+///
+/// An empty authority is the normal form: Psiphon and Aether choose their
+/// local SOCKS port at start-up, so the link says "find it" and the runtime
+/// probes the usual ports. A named port pins it.
+fn parse_psiphon(rest: &str) -> Result<ShareLink, String> {
+    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
+    let mut port = None;
+    let mut userinfo = None;
+    let mut host = "127.0.0.1";
+    let authority = authority.trim_end_matches('/');
+    let host_part = match authority.rsplit_once('@') {
+        Some((user, host)) => {
+            userinfo = Some(user);
+            host
+        }
+        None => authority,
+    };
+    if !host_part.is_empty() {
+        if let Ok(number) = host_part.parse::<u16>() {
+            if number == 0 {
+                return Err("Psiphon link port must be 1-65535".into());
+            }
+            port = Some(number);
+        } else if let Some((parsed_host, parsed_port)) =
+            zero_core::address::split_host_port(host_part)
+        {
+            if parsed_port == 0 {
+                return Err("Psiphon link port must be 1-65535".into());
+            }
+            host = parsed_host;
+            port = Some(parsed_port);
+        } else {
+            host = host_part;
+        }
+    }
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            if key.eq_ignore_ascii_case("port") {
+                let value: u16 = decode(value)
+                    .parse()
+                    .map_err(|_| "Psiphon link port is invalid".to_string())?;
+                if value == 0 {
+                    return Err("Psiphon link port must be 1-65535".into());
+                }
+                port = Some(value);
+            }
+        }
+    }
+    let auth = match userinfo.filter(|user| !user.is_empty()) {
+        None => None,
+        Some(user) => {
+            let (username, password) = user
+                .split_once(':')
+                .ok_or_else(|| "Psiphon link credential must be user:password".to_string())?;
+            Some(SocksCredential {
+                username: decode(username).into(),
+                password: decode(password).into(),
+            })
+        }
+    };
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Psiphon(PsiphonConfig {
+            address: Address::parse_host(host),
+            port,
+            auth,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(fragment),
+        outbound,
+    })
+}
+
 /// Resolvers given as `ip` or `ip:port` (`[v6]:port`), 53 when no port is named.
 fn parse_resolver(text: &str) -> Option<std::net::SocketAddr> {
     let text = text.trim();
@@ -782,6 +866,39 @@ fn parse_direct(rest: &str) -> Result<ShareLink, String> {
     })
 }
 
+/// Certificate pins a QUIC carrier's link can name, as SHA-256 of the leaf or
+/// a chain certificate. Hysteria writes `pinSHA256`, TUIC and Juicity write
+/// `pinned_certchain_sha256`; all three are hex and may list several hashes
+/// separated by commas or semicolons.
+fn link_cert_pins(query: &BTreeMap<String, String>) -> Result<Vec<[u8; 32]>, String> {
+    // `parse_query` lower-cases keys, so these are the lower-case spellings
+    // of `pinSHA256`, `pinned_certchain_sha256` and `pinnedPeerCertSha256`.
+    let text = query
+        .get("pinsha256")
+        .or_else(|| query.get("pinned_certchain_sha256"))
+        .or_else(|| query.get("pinnedpeercertsha256"))
+        .or_else(|| query.get("pin_sha256"));
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    let mut pins = Vec::new();
+    for entry in text
+        .split([',', ';', ' '])
+        .filter(|entry| !entry.trim().is_empty())
+    {
+        let entry = entry.trim().trim_start_matches("sha256/");
+        let bytes = crate::xray_json::parse_hex(entry)
+            .map_err(|error| format!("certificate pin {entry:?}: {error}"))?;
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| format!("certificate pin {entry:?} is not 32 bytes"))?;
+        if !pins.contains(&bytes) {
+            pins.push(bytes);
+        }
+    }
+    Ok(pins)
+}
+
 fn parse_hysteria2(rest: &str) -> Result<ShareLink, String> {
     let p = split_link(rest)?;
     if p.credential.is_empty() {
@@ -801,7 +918,7 @@ fn parse_hysteria2(rest: &str) -> Result<ShareLink, String> {
             allow_insecure: link_insecure(&p.query),
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: Vec::new(),
+            pinned_cert_sha256: link_cert_pins(&p.query)?,
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -848,7 +965,7 @@ fn parse_tuic(rest: &str) -> Result<ShareLink, String> {
             allow_insecure: link_insecure(&p.query),
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: Vec::new(),
+            pinned_cert_sha256: link_cert_pins(&p.query)?,
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -877,9 +994,10 @@ fn parse_tuic(rest: &str) -> Result<ShareLink, String> {
 /// Juicity's own share link. The credential is `uuid:password`, exactly like
 /// TUIC; the carrier is certificate TLS over QUIC with ALPN `h3`. The
 /// `congestion_control` hint is accepted and ignored (the QUIC stack picks the
-/// controller), and `pinned_certchain_sha256` is accepted and ignored because
-/// this client verifies the ordinary certificate chain rather than a pinned
-/// hash. `allow_insecure=1` is honoured like on every other TLS carrier.
+/// controller). `pinned_certchain_sha256` pins the chain by hash, which is how
+/// a Juicity deployment with a self-signed certificate is reached without
+/// disabling verification. `allow_insecure=1` is honoured like on every other
+/// TLS carrier.
 fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
     let p = split_link(rest)?;
     let (uuid_text, password) = p
@@ -903,7 +1021,7 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
             allow_insecure: link_insecure(&p.query),
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: Vec::new(),
+            pinned_cert_sha256: link_cert_pins(&p.query)?,
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -1012,6 +1130,11 @@ fn parse_wireguard(rest: &str) -> Result<ShareLink, String> {
                     .map(Into::into)
                     .unwrap_or_else(|_| value.into()),
             );
+        }
+    }
+    for key in ["i1", "i2", "i3", "i4", "i5"] {
+        if let Some(value) = get(key) {
+            amnezia.insert(key.into(), value.into());
         }
     }
     if !amnezia.is_empty() {
@@ -1134,8 +1257,16 @@ fn build_stream(q: &BTreeMap<String, String>, host: &str) -> Result<StreamSettin
                 trusted_roots: Vec::new(),
                 verify_names: Vec::new(),
                 key_log_file: None,
-                pinned_cert_sha256: crate::xray_json::parse_cert_pins(get("pcs"))
-                    .map_err(|error| format!("pcs: {error}"))?,
+                pinned_cert_sha256: {
+                    let mut pins = crate::xray_json::parse_cert_pins(get("pcs"))
+                        .map_err(|error| format!("pcs: {error}"))?;
+                    for pin in link_cert_pins(q)? {
+                        if !pins.contains(&pin) {
+                            pins.push(pin);
+                        }
+                    }
+                    pins
+                },
             })
         }
         "reality" => {
@@ -1533,12 +1664,12 @@ mod tests {
         );
         // A real UUID still parses as itself, dashed or not.
         expect(
-            "245abd35-7efa-4bc8-85d4-a04f3798329f",
-            "245abd35-7efa-4bc8-85d4-a04f3798329f",
+            "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
         );
         expect(
-            "245abd357efa4bc885d4a04f3798329f",
-            "245abd35-7efa-4bc8-85d4-a04f3798329f",
+            "a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d",
+            "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
         );
         // Xray's limits: empty, 31 bytes and over 36 are errors.
         assert!(parse_uuid("").is_err());
@@ -1548,14 +1679,14 @@ mod tests {
 
     #[test]
     fn fingerprints_follow_xray_defaults() {
-        const REALITY: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=reality&sni=a.com&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=ab&type=tcp";
+        const REALITY: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=reality&sni=a.com&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=ab&type=tcp";
         let Security::Reality(r) = outbound(&format!("{REALITY}&fp=")).stream.security else {
             panic!()
         };
         assert_eq!(r.fingerprint, Fingerprint::Chrome, "empty fp is Chrome");
         assert!(parse_link(&format!("{REALITY}&fp=unsafe")).is_err());
 
-        const TLS: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=tls&sni=a.com&type=ws";
+        const TLS: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=tls&sni=a.com&type=ws";
         let Security::Tls(t) = outbound(&format!("{TLS}&fp=unsafe")).stream.security else {
             panic!()
         };
@@ -1576,7 +1707,7 @@ mod tests {
 
     #[test]
     fn transport_names_and_escaped_separators_are_tolerated() {
-        let o = outbound("vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443?security=TLS&amp;type=Ws&amp;path=%2Fx&amp;sni=a.com");
+        let o = outbound("vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443?security=TLS&amp;type=Ws&amp;path=%2Fx&amp;sni=a.com");
         assert!(matches!(o.stream.transport, Transport::WebSocket(_)));
         assert!(matches!(o.stream.security, Security::Tls(_)));
     }
@@ -1593,7 +1724,7 @@ mod tests {
         use base64::Engine;
         let mut base = serde_json::json!({
             "v": "2", "ps": "t", "add": "1.2.3.4", "port": "443",
-            "id": "245abd35-7efa-4bc8-85d4-a04f3798329f", "aid": "0",
+            "id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "aid": "0",
             "scy": "auto", "net": "tcp", "type": "none", "host": "", "path": "", "tls": ""
         });
         for (k, v) in fields.as_object().unwrap() {
@@ -1655,10 +1786,10 @@ mod tests {
         assert!(error.contains("rc4-md5"), "{error}");
     }
 
-    const VLESS_REALITY: &str = "vless://245abd35-7efa-4bc8-85d4-a04f3798329f@1.2.3.4:443\
+    const VLESS_REALITY: &str = "vless://a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d@1.2.3.4:443\
 ?encryption=none&flow=xtls-rprx-vision&security=reality\
 &sni=www.googletagmanager.com&fp=chrome\
-&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY&sid=7963d08380d47375\
+&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=0123456789abcdef\
 &type=tcp&headerType=none#Test";
 
     const VLESS_WS: &str = "vless://2ff1826e-405c-40dc-8b36-9c4e14ad0d55@example.workers.dev:443\
@@ -1680,7 +1811,7 @@ mod tests {
         assert_eq!(&*r.server_name, "www.googletagmanager.com");
         assert_eq!(
             r.short_id,
-            vec![0x79, 0x63, 0xd0, 0x83, 0x80, 0xd4, 0x73, 0x75]
+            vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
         );
         assert_eq!(r.fingerprint, Fingerprint::Chrome);
         assert_eq!(l.outbound.stream.transport, Transport::Raw);
@@ -1778,7 +1909,7 @@ mod tests {
     fn rejects_reality_over_websocket() {
         let bad = VLESS_WS.replace(
             "security=tls",
-            "security=reality&pbk=F6PK1mARGsyeoVDKws76F0tNoIC1wd9sEG20c7yF2wY",
+            "security=reality&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
         );
         let err = parse_link(&bad).unwrap_err();
         assert!(err.contains("REALITY"), "unexpected: {err}");
@@ -1961,7 +2092,7 @@ mod tests {
         // Short text is a valid id to Xray (hashed into a UUID); what it
         // rejects is UUID-length text that is not hex, and anything longer.
         for bad_id in ["zz5abd35-7efa-4bc8-85d4-a04f3798329f", &"x".repeat(40)] {
-            let bad = VLESS_REALITY.replace("245abd35-7efa-4bc8-85d4-a04f3798329f", bad_id);
+            let bad = VLESS_REALITY.replace("a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", bad_id);
             assert!(parse_link(&bad).unwrap_err().contains("UUID"), "{bad_id}");
         }
     }
@@ -2280,7 +2411,7 @@ mod tests {
         }
     }
 
-    const UUID: &str = "245abd35-7efa-4bc8-85d4-a04f3798329f";
+    const UUID: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
     #[test]
     fn a_grpc_link_with_mode_multi_speaks_multihunk() {
@@ -2629,5 +2760,50 @@ mod tests {
         assert_ne!(format!("{a:?}"), format!("{b:?}"));
         // The value itself never shows in the debug form.
         assert!(!format!("{a:?}").contains("sesame"));
+    }
+    #[test]
+    fn quic_carrier_links_carry_certificate_pins() {
+        let pin = "ab".repeat(32);
+        let link = parse_link(&format!(
+            "hysteria2://secret@example.com:443?pinSHA256={pin}#pinned"
+        ))
+        .unwrap();
+        match &link.outbound.stream.security {
+            Security::Tls(tls) => {
+                assert_eq!(tls.pinned_cert_sha256, vec![[0xab; 32]]);
+            }
+            other => panic!("expected TLS, got {other:?}"),
+        }
+        assert!(parse_link(&format!(
+            "hysteria2://secret@example.com:443?pinSHA256={pin}zz#pinned"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn psiphon_and_aether_links_name_a_local_listener() {
+        let link = parse_link("psiphon://#Aether").unwrap();
+        assert_eq!(link.remark, "Aether");
+        match &link.outbound.protocol {
+            OutboundProtocol::Psiphon(p) => {
+                assert_eq!(p.address.to_string(), "127.0.0.1");
+                assert_eq!(p.port, None);
+                assert!(p.auth.is_none());
+            }
+            other => panic!("expected psiphon, got {other:?}"),
+        }
+
+        let pinned = parse_link("aether://user:pass@127.0.0.1:1080#A").unwrap();
+        match &pinned.outbound.protocol {
+            OutboundProtocol::Psiphon(p) => {
+                assert_eq!(p.port, Some(1080));
+                let auth = p.auth.as_ref().expect("credential");
+                assert_eq!(&*auth.username, "user");
+                assert_eq!(&*auth.password, "pass");
+            }
+            other => panic!("expected psiphon, got {other:?}"),
+        }
+        assert!(parse_link("psiphon://1080").is_ok());
+        assert!(parse_link("psiphon://0").is_err());
     }
 }
