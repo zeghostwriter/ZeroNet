@@ -36,11 +36,12 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - run: cargo build --release -p zeronet-tui
+      - run: cargo build --release -p zeronet-gui
       - run: cargo build --release -p zray-cli
       - name: package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist, pkg | Out-Null
+          New-Item -ItemType Directory -Force dist, pkg, gui | Out-Null
           Copy-Item target/release/zeronet-tui.exe pkg/ZeroNet.exe
           # TUN mode on Windows needs WireGuard's Wintun driver next to the
           # executable. Its prebuilt, signed DLL may be redistributed as is.
@@ -50,6 +51,12 @@ jobs:
           Copy-Item wintun/wintun/LICENSE.txt pkg/wintun-LICENSE.txt
           Compress-Archive -Path pkg/* -DestinationPath dist/ZeroNet-Windows-x64.zip
           Copy-Item target/release/zeronet-tui.exe dist/ZeroNet-Windows-x64.exe
+          # ZeroNet GUI: the desktop window.
+          Copy-Item target/release/zeronet-gui.exe gui/ZeroNet-GUI.exe
+          Copy-Item wintun/wintun/bin/amd64/wintun.dll gui/
+          Copy-Item wintun/wintun/LICENSE.txt gui/wintun-LICENSE.txt
+          Compress-Archive -Path gui/* -DestinationPath dist/ZeroNet-GUI-Windows-x64.zip
+          Copy-Item target/release/zeronet-gui.exe dist/ZeroNet-GUI-Windows-x64.exe
           # Zray Core: the engine without the app.
           New-Item -ItemType Directory -Force core | Out-Null
           Copy-Item target/release/zray.exe core/
@@ -86,7 +93,15 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: install GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libgl1-mesa-dev \
+            libwayland-dev libx11-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libxrandr-dev
       - run: cargo build --release -p zeronet-tui
+      - run: cargo build --release -p zeronet-gui
       - run: cargo build --release -p zray-cli
       - name: AppImage and tarball
         env:
@@ -117,6 +132,20 @@ jobs:
           mkdir -p "$pkg"
           cp target/release/zeronet-tui packaging/linux/zeronet.desktop packaging/icons/zeronet.png "$pkg/"
           tar -czf "dist/$pkg.tar.gz" "$pkg"
+
+          # ZeroNet GUI: the desktop window.
+          gui_app=ZeroNet-GUI.AppDir
+          install -Dm755 target/release/zeronet-gui "$gui_app/usr/bin/zeronet-gui"
+          install -Dm644 packaging/linux/zeronet-gui.desktop "$gui_app/zeronet-gui.desktop"
+          install -Dm644 packaging/icons/zeronet.png "$gui_app/zeronet.png"
+          install -Dm644 packaging/icons/zeronet.png "$gui_app/usr/share/icons/hicolor/512x512/apps/zeronet.png"
+          ln -s usr/bin/zeronet-gui "$gui_app/AppRun"
+          ./appimagetool --no-appstream "$gui_app" "dist/ZeroNet-GUI-Linux-${LABEL}.AppImage"
+          install -m755 target/release/zeronet-gui "dist/ZeroNet-GUI-Linux-${LABEL}"
+          gui_pkg="ZeroNet-GUI-Linux-${LABEL}"
+          mkdir -p "$gui_pkg"
+          cp target/release/zeronet-gui packaging/linux/zeronet-gui.desktop packaging/icons/zeronet.png "$gui_pkg/"
+          tar -czf "dist/$gui_pkg.tar.gz" "$gui_pkg"
 
           # Zray Core: the engine without the app, as a tarball and bare.
           core="ZrayCore-Linux-${LABEL}"
@@ -266,9 +295,12 @@ jobs:
 
             | | Download this | |
             |---|---|---|
-            | 🪟 Windows | `ZeroNet-Windows-x64.zip` | Extract, double-click `ZeroNet.exe` |
-            | 🐧 Linux, most computers (Intel / AMD) | `ZeroNet-Linux-x64.AppImage` | Make it executable, double-click |
-            | 🐧 Linux on ARM (Raspberry Pi, ARM laptops) | `ZeroNet-Linux-ARM64.AppImage` | Make it executable, double-click |
+            | 🪟 Windows (GUI) | `ZeroNet-GUI-Windows-x64.zip` | Extract, double-click `ZeroNet-GUI.exe` |
+            | 🪟 Windows (TUI) | `ZeroNet-Windows-x64.zip` | Extract, double-click `ZeroNet.exe` |
+            | 🐧 Linux x64 (GUI) | `ZeroNet-GUI-Linux-x64.AppImage` | Make it executable, double-click |
+            | 🐧 Linux x64 (TUI) | `ZeroNet-Linux-x64.AppImage` | Make it executable, double-click |
+            | 🐧 Linux ARM64 (GUI) | `ZeroNet-GUI-Linux-ARM64.AppImage` | Make it executable, double-click |
+            | 🐧 Linux ARM64 (TUI) | `ZeroNet-Linux-ARM64.AppImage` | Make it executable, double-click |
             | 🤖 Android, any phone | `ZeroNet-Android-universal.apk` | Install it |
 
             **Zray Core** is the same engine without the app, a command-line program for servers, routers and scripts (`zray run config.json`):

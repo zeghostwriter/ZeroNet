@@ -92,6 +92,7 @@ fn client(port: u16, secret: [u8; 32], server_public: [u8; 32], address: &str) -
             addresses: vec![address.parse().unwrap()],
             persistent_keepalive: Some(5),
             obfuscation: Default::default(),
+            cps: Default::default(),
             reserved: [0; 3],
             dns: "127.0.0.1:53".parse().unwrap(),
         },

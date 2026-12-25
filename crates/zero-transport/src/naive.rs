@@ -175,10 +175,20 @@ mod tests {
     #[tokio::test]
     async fn naive_h2_connect_with_auth_and_padding_relays_both_ways() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
         let srv = tokio::spawn(async move {
             let mut h2_srv = h2::server::handshake(server_io).await.unwrap();
-            let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let drive = tokio::spawn(async move {
+                while let Some(Ok((req, respond))) = h2_srv.accept().await {
+                    if tx.send((req, respond)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let (req, mut respond) = rx.recv().await.unwrap();
             assert_eq!(req.method(), Method::CONNECT);
             assert_eq!(req.uri().authority().unwrap().as_str(), "example.com:443");
             assert!(req.headers().contains_key("proxy-authorization"));
@@ -201,8 +211,11 @@ mod tests {
             assert_eq!(&chunk[..], b"naive-ping");
             send.send_data(Bytes::from_static(b"naive-pong"), true)
                 .unwrap();
-            // Keep H2 connection alive briefly for flush.
-            let _ = h2_srv.accept().await;
+            let _ = done_rx.await;
+            drop(send);
+            drop(recv);
+            drop(rx);
+            drive.abort();
         });
 
         let cfg = NaiveConfig {
@@ -215,6 +228,7 @@ mod tests {
         let mut reply = [0u8; 10];
         tunnel.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"naive-pong");
+        let _ = done_tx.send(());
         let _ = tunnel.shutdown().await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;
     }
