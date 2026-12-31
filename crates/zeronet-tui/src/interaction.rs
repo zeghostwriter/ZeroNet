@@ -31,6 +31,7 @@ pub enum ComponentId {
     NavActivity,
     NavLedger,
     NavDiagnostics,
+    NavEngines,
     FooterUsage,
     ActivitySortCpu,
     ActivitySortMemory,

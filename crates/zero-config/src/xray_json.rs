@@ -1109,6 +1109,18 @@ fn read_key_blob(certificate: &Value, path: &str) -> R<Vec<u8>> {
 }
 
 /// A client's `email`, the name Xray's `user` rules and statistics use.
+/// An account's name: Xray's `email`, or the `name` sing-box gives users.
+fn account_name(client: &Value) -> Option<Arc<str>> {
+    client_email(client).or_else(|| {
+        client
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(Arc::from)
+    })
+}
+
 fn client_email(client: &Value) -> Option<Arc<str>> {
     client
         .get("email")
@@ -1116,6 +1128,49 @@ fn client_email(client: &Value) -> Option<Arc<str>> {
         .map(str::trim)
         .filter(|email| !email.is_empty())
         .map(Arc::from)
+}
+
+/// One entry of an inbound's `settings.clients`, in Xray's shape, for the
+/// inbound `protocol` (`vless`, `vmess` or `trojan`). It is read exactly as
+/// the same entry in a configuration would be, so an account added to a
+/// running server cannot differ from one written in the file.
+pub fn parse_inbound_client(protocol: &str, client: &Value) -> R<InboundClient> {
+    let settings = serde_json::json!({ "clients": [client] });
+    let path = "client";
+    match protocol {
+        "vless" => {
+            let mut users = parse_vless_inbound(Some(&settings), path)?.users.into_vec();
+            Ok(InboundClient::Vless(users.remove(0)))
+        }
+        "vmess" => {
+            let mut users = parse_vmess_inbound(Some(&settings), path)?.users.into_vec();
+            Ok(InboundClient::Vmess(users.remove(0)))
+        }
+        "trojan" => {
+            let trojan = parse_trojan_inbound(Some(&settings), path)?;
+            Ok(InboundClient::Trojan {
+                password_hash: trojan.password_hashes[0],
+                email: trojan.emails[0].clone(),
+            })
+        }
+        "hysteria2" | "anytls" => parse_password_account(client, path),
+        "tuic" => parse_tuic_user(client, path).map(InboundClient::Tuic),
+        "shadowsocks" => Err(
+            "a shadowsocks account depends on the inbound's method; use parse_shadowsocks_client"
+                .into(),
+        ),
+        "zerov1" | "tide" => parse_tide_client(client, path),
+        "wireguard" => parse_wireguard_peer(client, path).map(InboundClient::WireGuard),
+        other => Err(format!(
+            "accounts cannot be added to a {other} inbound; only vless, vmess, trojan, shadowsocks, hysteria2, tuic, anytls, zerov1 and wireguard"
+        )),
+    }
+}
+
+/// One entry of a Shadowsocks inbound's `settings.clients`, for an inbound
+/// of `method` (see [`parse_inbound_client`]).
+pub fn parse_shadowsocks_client(method: ShadowsocksMethod, client: &Value) -> R<InboundClient> {
+    parse_shadowsocks_user(method, client, "client").map(InboundClient::Shadowsocks)
 }
 
 fn parse_vless_inbound(settings: Option<&Value>, path: &str) -> R<VlessInboundConfig> {
@@ -1154,9 +1209,8 @@ fn parse_vless_inbound(settings: Option<&Value>, path: &str) -> R<VlessInboundCo
                 .map(Arc::from),
         });
     }
-    if users.is_empty() {
-        return Err(format!("{path}.settings.clients must not be empty"));
-    }
+    // No account yet is a normal state for a server a panel manages:
+    // nobody gets in until one is added.
     let decryption = match settings
         .and_then(|s| s.get("decryption"))
         .and_then(Value::as_str)
@@ -1276,9 +1330,8 @@ fn parse_trojan_inbound(settings: Option<&Value>, path: &str) -> R<TrojanInbound
         password_hashes.push(crate::trojan_hash(password));
         emails.push(client_email(client));
     }
-    if password_hashes.is_empty() {
-        return Err(format!("{path}.settings.clients must not be empty"));
-    }
+    // No account yet is a normal state for a server a panel manages:
+    // nobody gets in until one is added.
     Ok(TrojanInboundConfig {
         password_hashes: password_hashes.into_boxed_slice(),
         emails: emails.into_boxed_slice(),
@@ -1318,9 +1371,8 @@ fn parse_vmess_inbound(settings: Option<&Value>, path: &str) -> R<VmessInboundCo
             })
         })
         .collect::<R<Vec<_>>>()?;
-    if users.is_empty() {
-        return Err(format!("{path}.settings.clients must not be empty"));
-    }
+    // No account yet is a normal state for a server a panel manages:
+    // nobody gets in until one is added.
     Ok(VmessInboundConfig {
         users: users.into_boxed_slice(),
     })
@@ -1328,23 +1380,102 @@ fn parse_vmess_inbound(settings: Option<&Value>, path: &str) -> R<VmessInboundCo
 
 fn parse_shadowsocks_inbound(settings: Option<&Value>, path: &str) -> R<ShadowsocksInboundConfig> {
     let settings = settings.ok_or_else(|| format!("{path}.settings is required"))?;
-    let method = settings
+    let listed = settings.get("clients").and_then(Value::as_array);
+    let clients = listed.map(Vec::as_slice).unwrap_or_default();
+    // Xray's legacy multi-user form names the method on each client and not
+    // on the inbound; all of them must agree, since one listener serves one.
+    let method_text = settings
         .get("method")
+        .or_else(|| clients.first().and_then(|client| client.get("method")))
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("{path}.settings.method is required"))
-        .and_then(|value| {
-            ShadowsocksMethod::parse(value)
-                .ok_or_else(|| format!("{path}.settings.method {value:?} is unsupported"))
-        })?;
+        .ok_or_else(|| format!("{path}.settings.method is required"))?;
+    let method = ShadowsocksMethod::parse(method_text)
+        .ok_or_else(|| format!("{path}.settings.method {method_text:?} is unsupported"))?;
     let password = settings
         .get("password")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("{path}.settings.password is required"))?;
+        .filter(|value| !value.is_empty());
+    let mut users = Vec::with_capacity(clients.len());
+    for (idx, client) in clients.iter().enumerate() {
+        let client_path = format!("{path}.settings.clients[{idx}]");
+        users.push(parse_shadowsocks_user(method, client, &client_path)?);
+    }
+    if listed.is_none() && password.is_none() {
+        return Err(format!(
+            "{path}.settings.password or settings.clients is required for shadowsocks"
+        ));
+    }
+    if method.is_2022() {
+        let server_key = password.ok_or_else(|| {
+            format!("{path}.settings.password (the server key) is required for a 2022 method")
+        })?;
+        check_2022_key(method, server_key, &format!("{path}.settings.password"))?;
+        if !users.is_empty() && method == ShadowsocksMethod::Blake3Chacha20Poly1305 {
+            return Err(format!(
+                "{path}.settings.clients: 2022-blake3-chacha20-poly1305 has no multi-user form"
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(duplicate) = users.iter().find(|user| !seen.insert(&user.password)) {
+        return Err(format!(
+            "{path}.settings.clients: two clients share the password of {}",
+            duplicate.email.as_deref().unwrap_or("an account")
+        ));
+    }
     Ok(ShadowsocksInboundConfig {
         method,
-        password: password.into(),
+        password: password.unwrap_or_default().into(),
+        users: users.into_boxed_slice(),
+        multi_user: listed.is_some(),
+        email: client_email(settings),
     })
+}
+
+/// One entry of a Shadowsocks inbound's `settings.clients`.
+fn parse_shadowsocks_user(
+    method: ShadowsocksMethod,
+    client: &Value,
+    path: &str,
+) -> R<ShadowsocksInboundUser> {
+    if let Some(own) = client.get("method").and_then(Value::as_str) {
+        if ShadowsocksMethod::parse(own) != Some(method) {
+            return Err(format!(
+                "{path}.method {own:?} differs from the inbound's; one inbound serves one method"
+            ));
+        }
+    }
+    let password = client
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{path}.password is required"))?;
+    if method.is_2022() {
+        check_2022_key(method, password, &format!("{path}.password"))?;
+    }
+    Ok(ShadowsocksInboundUser {
+        password: password.into(),
+        email: client_email(client),
+    })
+}
+
+/// A Shadowsocks 2022 key is base64 of exactly the method's key length.
+fn check_2022_key(method: ShadowsocksMethod, key: &str, path: &str) -> R<()> {
+    use base64::Engine as _;
+    let want = match method {
+        ShadowsocksMethod::Blake3Aes128Gcm => 16,
+        _ => 32,
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(key.trim())
+        .map_err(|_| format!("{path} must be a base64 key of {want} bytes"))?;
+    if decoded.len() != want {
+        return Err(format!(
+            "{path} must be a base64 key of {want} bytes, not {}",
+            decoded.len()
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- outbounds
@@ -1442,6 +1573,15 @@ fn parse_outbound(v: &Value, idx: usize, out: &mut ParseOutput) -> R<Outbound> {
         if v.get("protocol").is_some() {
             return Err(format!("{path} sets both `link` and `protocol`"));
         }
+        if link
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("chain"))
+        {
+            return Err(format!(
+                "{path}.link is a chain profile; pass it through the profile builder so its carrier is included"
+            ));
+        }
+
         let parsed = crate::share_link::parse_link(link)
             .map_err(|error| format!("{path}.link is not a usable share link: {error}"))?;
         let mut outbound = parsed.outbound;
@@ -1594,6 +1734,15 @@ fn parse_outbound(v: &Value, idx: usize, out: &mut ParseOutput) -> R<Outbound> {
         "juicity" => parse_juicity(settings, &path)?,
         "wireguard" | "amnezia-wg" | "amneziawg" => parse_amnezia_wireguard(settings, &path)?,
         "warp" | "masque" => parse_warp(settings, &path)?,
+        "dnstt" => parse_dnstt(settings, &path)?,
+        "mtproto" => parse_mtproto(settings, &path)?,
+        "naive" => parse_naive(settings, &path)?,
+        "opera" => parse_opera(settings, &path)?,
+        "sstp" => parse_sstp(settings, &path)?,
+        "openvpn" | "ovpn" => parse_openvpn(settings, &path)?,
+        "snowflake" => parse_snowflake(settings, &path)?,
+        "fluxcore" => parse_fluxcore(settings, &path)?,
+        "openrung" => parse_openrung(settings, &path)?,
         "" => {
             // Empty outbound protocol placeholder often generated by clients like Qv2ray for dummy proxy node
             OutboundProtocol::Blackhole { response: None }
@@ -1636,6 +1785,14 @@ fn parse_outbound(v: &Value, idx: usize, out: &mut ParseOutput) -> R<Outbound> {
                 ));
             }
             stream.evasion = legacy;
+        }
+        if let Some(preset) = settings
+            .and_then(|s| s.get("shapingPreset").or_else(|| s.get("shaping_preset")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("none"))
+        {
+            stream.evasion.shaping_preset = Some(Box::from(preset.to_ascii_lowercase()));
         }
     }
     // The same overlay a link outbound takes, so a hand-written outbound can
@@ -1783,11 +1940,10 @@ fn parse_direct_policy(settings: Option<&Value>, path: &str) -> R<Option<Arc<Dir
             }
             // `delay` is the current name; `blockDelay` is the deprecated one.
             let delay = rule.get("delay").filter(|value| !value.is_null());
-            let block_delay_secs =
-                match delay.or_else(|| rule.get("blockDelay").filter(|value| !value.is_null())) {
-                    None => (30, 90),
-                    Some(value) => parse_secs_range(value, 0, &format!("{here}.delay"))?,
-                };
+            let block_delay_secs = match delay.or_else(|| rule.get("blockDelay").filter(|value| !value.is_null())) {
+                None => (30, 90),
+                Some(value) => parse_secs_range(value, 0, &format!("{here}.delay"))?,
+            };
             let reply = if allow {
                 None
             } else {
@@ -2036,6 +2192,15 @@ fn parse_shadowsocks(settings: Option<&Value>, path: &str) -> R<OutboundProtocol
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("{path}.settings.servers[0].password is required"))?;
+    let outline_prefix = server
+        .get("outlinePrefix")
+        .or_else(|| server.get("outline_prefix"))
+        .or_else(|| server.get("prefix"))
+        .or_else(|| settings.and_then(|s| s.get("outlinePrefix").or_else(|| s.get("outline_prefix"))))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(Box::from);
     Ok(OutboundProtocol::Shadowsocks(ShadowsocksConfig {
         address: Address::parse_host(
             server
@@ -2049,6 +2214,7 @@ fn parse_shadowsocks(settings: Option<&Value>, path: &str) -> R<OutboundProtocol
             .ok_or_else(|| format!("{path}.settings.servers[0].port is required (1-65535)"))?,
         method,
         password: password.into(),
+        outline_prefix,
     }))
 }
 
@@ -2204,50 +2370,130 @@ fn parse_upstream(settings: Option<&Value>, path: &str, http: bool) -> R<Outboun
 /// `port` is optional, because Psiphon picks its SOCKS port at start-up. Both
 /// the flat shape and Xray's `servers[0]`/`users[0]` shape are accepted so a
 /// hand-written config and a generated one look the same to the parser.
-fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
-    let settings = settings.unwrap_or(&Value::Null);
-    let server = settings
-        .get("servers")
-        .and_then(Value::as_array)
-        .and_then(|servers| servers.first())
-        .unwrap_or(settings);
-    let address = server
-        .get("address")
-        .and_then(Value::as_str)
-        .filter(|address| !address.is_empty())
-        .unwrap_or("127.0.0.1");
-    let port = match server.get("port") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
+pub(crate) fn parse_psiphon(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let settings = settings.ok_or_else(|| format!("{path}.settings is required for psiphon"))?;
+
+    let entries = match settings.get("serverEntries") {
+        None | Some(Value::Null) => "[]".to_owned(),
+        Some(Value::String(text)) => {
+            let value: Value = serde_json::from_str(text)
+                .map_err(|error| format!("{path}.settings.serverEntries: {error}"))?;
+            match value {
+                Value::Object(_) => text.clone(),
+                Value::Array(items) if items.iter().all(Value::is_object) => text.clone(),
+                _ => {
+                    return Err(format!(
+                        "{path}.settings.serverEntries must be an object or an array of objects"
+                    ));
+                }
+            }
+        }
+        Some(Value::Object(_)) => serde_json::to_string(
+            settings.get("serverEntries").expect("value was matched"),
+        )
+        .map_err(|error| format!("{path}.settings.serverEntries: {error}"))?,
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => {
+            serde_json::to_string(settings.get("serverEntries").expect("value was matched"))
+                .map_err(|error| format!("{path}.settings.serverEntries: {error}"))?
+        }
+        Some(_) => {
+            return Err(format!(
+                "{path}.settings.serverEntries must be an object or an array of objects"
+            ));
+        }
+    };
+
+    let text = |key: &str| -> R<Option<Box<str>>> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone().into())),
+            Some(Value::String(_)) => Ok(None),
+            Some(_) => Err(format!("{path}.settings.{key} must be a string")),
+        }
+    };
+    let string_list = |key: &str| -> R<Vec<Box<str>>> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::String(value)) if !value.is_empty() => Ok(vec![value.clone().into()]),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(Box::from)
+                        .ok_or_else(|| format!("{path}.settings.{key} entries must be strings"))
+                })
+                .collect(),
+            Some(_) => Err(format!(
+                "{path}.settings.{key} must be a string or an array of strings"
+            )),
+        }
+    };
+    let number = |key: &str, default: u64, min: u64, max: u64| -> R<u64> {
+        match settings.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => value
                 .as_u64()
-                .filter(|port| *port > 0 && *port <= u16::MAX as u64)
-                .ok_or_else(|| format!("{path}.settings.port is invalid for psiphon"))?
-                as u16,
-        ),
+                .filter(|number| (min..=max).contains(number))
+                .ok_or_else(|| {
+                    format!("{path}.settings.{key} must be an integer in {min}..={max}")
+                }),
+        }
     };
-    let user = server
-        .get("users")
-        .and_then(Value::as_array)
-        .and_then(|users| users.first())
-        .unwrap_or(server);
-    let text = |key: &str| {
-        user.get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+
+    let remote_server_list_urls = string_list("remoteServerListUrls")?;
+    let protocols = if settings.get("protocols").is_some() {
+        string_list("protocols")?
+    } else {
+        string_list("limitTunnelProtocols")?
     };
-    let auth = match (text("user"), text("pass")) {
-        (None, None) => None,
-        (Some(username), Some(password)) => Some(SocksCredential {
-            username: username.into(),
-            password: password.into(),
-        }),
-        _ => return Err(format!("{path}.settings: psiphon needs both user and pass")),
+    const PROTOCOLS: &[&str] = &[
+        "SSH",
+        "OSSH",
+        "TLS-OSSH",
+        "SHADOWSOCKS-OSSH",
+        "UNFRONTED-MEEK-OSSH",
+        "UNFRONTED-MEEK-HTTPS-OSSH",
+        "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+        "FRONTED-MEEK-OSSH",
+        "FRONTED-MEEK-HTTP-OSSH",
+        "QUIC-OSSH",
+        "FRONTED-MEEK-QUIC-OSSH",
+        "TAPDANCE-OSSH",
+        "CONJURE-OSSH",
+    ];
+    if let Some(unknown) = protocols.iter().find(|name| {
+        !PROTOCOLS.contains(&name.as_ref())
+            && !name.starts_with("INPROXY-WEBRTC-")
+    }) {
+        return Err(format!(
+            "{path}.settings.protocols contains unknown Psiphon transport {unknown:?}"
+        ));
+    }
+
+    let tactics = match settings.get("tactics") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => return Err(format!("{path}.settings.tactics must be a boolean")),
     };
+
     Ok(OutboundProtocol::Psiphon(PsiphonConfig {
-        address: Address::parse_host(address),
-        port,
-        auth,
+        server_entries: entries.into(),
+        server_entry_signature_public_key: text("serverEntrySignaturePublicKey")?,
+        remote_server_list_urls,
+        egress_region: text("egressRegion")?,
+        protocols,
+        upstream_proxy_url: text("upstreamProxyUrl")?,
+        tactics,
+        tactics_url: text("tacticsUrl")?,
+        establish_timeout_seconds: number("establishTimeoutSeconds", 20, 1, 600)?,
+        establish_concurrency: number("establishConcurrency", 3, 1, 8)? as u8,
+        tunnel_pool_size: number("tunnelPoolSize", 1, 1, 32)? as u8,
+        max_channels: number("maxChannels", 128, 1, 4096)? as u32,
+        keepalive_interval_seconds: number("keepaliveIntervalSeconds", 25, 0, 3600)?,
+        propagation_channel_id: text("propagationChannelId")?,
+        sponsor_id: text("sponsorId")?,
+        client_version: text("clientVersion")?,
+        client_platform: text("clientPlatform")?,
     }))
 }
 
@@ -2382,6 +2628,27 @@ fn parse_tide(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
     }))
 }
 
+/// A ZeroV1 account: `id` as a Tide key (16 bytes of URL-safe base64) or a
+/// UUID, whose 16 bytes are the key; `name` (or `email`) is required, as
+/// that is how the account is found again.
+fn parse_tide_client(client: &Value, path: &str) -> R<InboundClient> {
+    let text = client.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = match crate::share_link::parse_uuid(text) {
+        Ok(uuid) => uuid,
+        Err(_) => tide_key(client.get("id"), &format!("{path}.id"))?,
+    };
+    let name = client
+        .get("name")
+        .or_else(|| client.get("email"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("{path}.name is required for a zerov1 account"))?;
+    Ok(InboundClient::Tide {
+        id,
+        name: Arc::from(name),
+    })
+}
+
 fn parse_tide_inbound(settings: Option<&Value>, path: &str) -> R<TideInboundConfig> {
     let settings = settings.ok_or_else(|| format!("{path}.settings is required for tide"))?;
     let mut users = Vec::new();
@@ -2464,33 +2731,89 @@ fn parse_tide_relay(settings: Option<&Value>, path: &str) -> R<TideRelayConfig> 
     })
 }
 
-fn parse_anytls_inbound(settings: Option<&Value>, path: &str) -> R<AnyTlsInboundConfig> {
-    let settings = settings.ok_or_else(|| format!("{path}.settings is required for anytls"))?;
-    let mut passwords = Vec::new();
+/// The password accounts of a Hysteria2 or AnyTLS inbound: `settings.password`
+/// (named by `settings.email`) and each of `settings.users` (Xray's `clients`
+/// too), as parallel lists of passwords and names.
+#[allow(clippy::type_complexity)]
+fn parse_password_accounts(
+    settings: &Value,
+    path: &str,
+    protocol: &str,
+) -> R<(Box<[Box<str>]>, Box<[Option<Arc<str>>]>)> {
+    let mut passwords: Vec<Box<str>> = Vec::new();
+    let mut emails = Vec::new();
     if let Some(password) = settings.get("password").and_then(Value::as_str) {
         if password.is_empty() {
             return Err(format!("{path}.settings.password must not be empty"));
         }
-        passwords.push(Box::<str>::from(password));
+        passwords.push(password.into());
+        emails.push(client_email(settings));
     }
-    if let Some(users) = settings.get("users").and_then(Value::as_array) {
-        for (index, user) in users.iter().enumerate() {
-            let password = user
-                .get("password")
-                .and_then(Value::as_str)
-                .filter(|password| !password.is_empty())
-                .ok_or_else(|| format!("{path}.settings.users[{index}].password is required"))?;
-            passwords.push(password.into());
-        }
+    let users = settings
+        .get("users")
+        .or_else(|| settings.get("clients"))
+        .and_then(Value::as_array);
+    let listed = users.is_some();
+    for (index, user) in users.into_iter().flatten().enumerate() {
+        let account = parse_password_account(user, &format!("{path}.settings.users[{index}]"))?;
+        let InboundClient::Password { password, email } = account else {
+            unreachable!("a password account")
+        };
+        passwords.push(password);
+        emails.push(email);
     }
-    if passwords.is_empty() {
+    // An empty `users` list is an inbound with no account yet, as a panel
+    // makes one; with neither key it is a mistake.
+    if passwords.is_empty() && !listed {
         return Err(format!(
-            "{path}.settings.password or settings.users is required for anytls"
+            "{path}.settings.password or settings.users is required for {protocol}"
         ));
     }
-    Ok(AnyTlsInboundConfig {
-        passwords: passwords.into_boxed_slice(),
+    let mut seen = std::collections::HashSet::new();
+    if passwords.iter().any(|password| !seen.insert(password)) {
+        return Err(format!("{path}.settings: two accounts share a password"));
+    }
+    Ok((passwords.into_boxed_slice(), emails.into_boxed_slice()))
+}
+
+/// One Hysteria2 or AnyTLS account: `{"password": ..., "email": ...}`.
+fn parse_password_account(user: &Value, path: &str) -> R<InboundClient> {
+    let password = user
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| format!("{path}.password is required"))?;
+    Ok(InboundClient::Password {
+        password: password.into(),
+        email: account_name(user),
     })
+}
+
+/// One TUIC account: `{"uuid": ..., "password": ..., "email": ...}`.
+fn parse_tuic_user(user: &Value, path: &str) -> R<TuicInboundUser> {
+    let uuid = user
+        .get("uuid")
+        .or_else(|| user.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{path}.uuid is required for tuic"))
+        .and_then(crate::share_link::parse_uuid)
+        .map_err(|error| format!("{path}.uuid: {error}"))?;
+    let password = user
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{path}.password is required for tuic"))?;
+    Ok(TuicInboundUser {
+        uuid,
+        password: password.into(),
+        email: account_name(user),
+    })
+}
+
+fn parse_anytls_inbound(settings: Option<&Value>, path: &str) -> R<AnyTlsInboundConfig> {
+    let settings = settings.ok_or_else(|| format!("{path}.settings is required for anytls"))?;
+    let (passwords, emails) = parse_password_accounts(settings, path, "anytls")?;
+    Ok(AnyTlsInboundConfig { passwords, emails })
 }
 
 /// Xray's `hysteria` outbound as the Hysteria 2 outbound Zray has. Xray
@@ -2543,7 +2866,7 @@ fn xray_hysteria_inbound(v: &Value, path: &str) -> R<Value> {
             user.get("auth")
                 .and_then(Value::as_str)
                 .filter(|auth| !auth.is_empty())
-                .map(|auth| serde_json::json!({ "password": auth }))
+                .map(|auth| serde_json::json!({ "password": auth, "email": user.get("email") }))
                 .ok_or_else(|| format!("{path}.settings.users[{index}].auth is required"))
         })
         .collect::<R<_>>()?;
@@ -2736,11 +3059,288 @@ fn parse_juicity(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
         .and_then(Value::as_str)
         .filter(|password| !password.is_empty())
         .ok_or_else(|| format!("{path}.settings.password is required for juicity"))?;
+    let pinned_certchain_sha256: Vec<Box<str>> = server
+        .and_then(|s| {
+            s.get("pinnedCertChainSha256")
+                .or_else(|| s.get("pinned_certchain_sha256"))
+        })
+        .or_else(|| {
+            settings.get("pinnedCertChainSha256")
+                .or_else(|| settings.get("pinned_certchain_sha256"))
+        })
+        .map(|val| match val {
+            Value::String(s) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(Box::from)
+                .collect(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(Box::from)
+                .collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    let allow_insecure = server
+        .and_then(|s| s.get("allowInsecure").or_else(|| s.get("allow_insecure")))
+        .or_else(|| settings.get("allowInsecure").or_else(|| settings.get("allow_insecure")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(OutboundProtocol::Juicity(JuicityConfig {
         address: Address::parse_host(address),
         port,
         uuid,
         password: password.into(),
+        pinned_certchain_sha256,
+        allow_insecure,
+    }))
+}
+
+fn parse_dnstt(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let s = settings.ok_or_else(|| format!("{path}.settings is required for dnstt"))?;
+    let domain = s
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.domain is required for dnstt"))?;
+    let pubkey = s
+        .get("pubkey")
+        .or_else(|| s.get("publicKey"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.pubkey is required for dnstt"))?;
+    let resolver = s
+        .get("resolver")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(Box::from);
+    Ok(OutboundProtocol::Dnstt(DnsttConfig {
+        domain: domain.trim().to_ascii_lowercase().into(),
+        pubkey: pubkey.trim().to_ascii_lowercase().into(),
+        resolver,
+    }))
+}
+
+fn parse_mtproto(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let s = settings.ok_or_else(|| format!("{path}.settings is required for mtproto"))?;
+    let address = s
+        .get("address")
+        .or_else(|| s.get("server"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.address is required for mtproto"))?;
+    let port = s
+        .get("port")
+        .and_then(json_port)
+        .ok_or_else(|| format!("{path}.settings.port is required (1-65535)"))?;
+    let secret = s
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.secret is required for mtproto"))?;
+    Ok(OutboundProtocol::Mtproto(MtprotoConfig {
+        address: Address::parse_host(address),
+        port,
+        secret: secret.trim().into(),
+    }))
+}
+
+fn parse_naive(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let s = settings.ok_or_else(|| format!("{path}.settings is required for naive"))?;
+    let address = s
+        .get("address")
+        .or_else(|| s.get("server"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.address is required for naive"))?;
+    let port = s
+        .get("port")
+        .and_then(json_port)
+        .unwrap_or(443);
+    let username = s
+        .get("username")
+        .or_else(|| s.get("user"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(Box::from);
+    let password = s
+        .get("password")
+        .or_else(|| s.get("pass"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(Box::from);
+    let padding = s.get("padding").and_then(Value::as_bool).unwrap_or(true);
+    Ok(OutboundProtocol::Naive(NaiveConfig {
+        address: Address::parse_host(address),
+        port,
+        username,
+        password,
+        padding,
+    }))
+}
+
+fn parse_opera(settings: Option<&Value>, _path: &str) -> R<OutboundProtocol> {
+    let s = settings.and_then(Value::as_object);
+    let get_str = |k: &str| {
+        s.and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let region = get_str("region").unwrap_or("EU").to_ascii_uppercase().into();
+    let auth = match (get_str("username"), get_str("password")) {
+        (Some(u), Some(p)) => Some(SocksCredential {
+            username: u.into(),
+            password: p.into(),
+        }),
+        _ => None,
+    };
+    Ok(OutboundProtocol::Opera(OperaConfig {
+        region,
+        fake_sni: get_str("fakeSni")
+            .or_else(|| get_str("fake_sni"))
+            .map(Box::from),
+        override_host: get_str("overrideHost")
+            .or_else(|| get_str("override_host"))
+            .map(Box::from),
+        override_port: s
+            .and_then(|m| m.get("overridePort").or_else(|| m.get("override_port")))
+            .and_then(json_port),
+        bootstrap_dns: get_str("bootstrapDns")
+            .or_else(|| get_str("bootstrap_dns"))
+            .map(Box::from),
+        auth,
+    }))
+}
+
+fn parse_sstp(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let s = settings.ok_or_else(|| format!("{path}.settings is required for sstp"))?;
+    let address = s
+        .get("address")
+        .or_else(|| s.get("server"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.address is required for sstp"))?;
+    let port = s.get("port").and_then(json_port).unwrap_or(443);
+    let opt = |k: &str| {
+        s.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(Box::from)
+    };
+    Ok(OutboundProtocol::Sstp(SstpConfig {
+        address: Address::parse_host(address),
+        port,
+        sni: opt("sni"),
+        username: opt("username").or_else(|| opt("user")),
+        password: opt("password").or_else(|| opt("pass")),
+    }))
+}
+
+fn parse_openvpn(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let s = settings.ok_or_else(|| format!("{path}.settings is required for openvpn"))?;
+    let address = s
+        .get("address")
+        .or_else(|| s.get("server"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.address is required for openvpn"))?;
+    let port = s.get("port").and_then(json_port).unwrap_or(1194);
+    let proto = s
+        .get("proto")
+        .and_then(Value::as_str)
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase()
+        .into();
+    let opt = |k: &str| {
+        s.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(Box::from)
+    };
+    Ok(OutboundProtocol::OpenVpn(OpenVpnConfig {
+        address: Address::parse_host(address),
+        port,
+        proto,
+        profile_ovpn: opt("profileOvpn").or_else(|| opt("profile_ovpn")).or_else(|| opt("profile")),
+        sni: opt("sni"),
+    }))
+}
+
+fn parse_snowflake(settings: Option<&Value>, path: &str) -> R<OutboundProtocol> {
+    let s = settings.ok_or_else(|| format!("{path}.settings is required for snowflake"))?;
+    let bridge_line = s
+        .get("bridgeLine")
+        .or_else(|| s.get("bridge_line"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("{path}.settings.bridgeLine is required for snowflake"))?;
+    let front = s
+        .get("front")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .map(Box::from);
+    let ice_servers = s
+        .get("iceServers")
+        .or_else(|| s.get("ice_servers"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|v| !v.trim().is_empty())
+                .map(Box::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(OutboundProtocol::Snowflake(SnowflakeConfig {
+        bridge_line: bridge_line.trim().into(),
+        front,
+        ice_servers,
+    }))
+}
+
+fn parse_fluxcore(settings: Option<&Value>, _path: &str) -> R<OutboundProtocol> {
+    let s = settings.and_then(Value::as_object);
+    let get = |k: &str| {
+        s.and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let mode = get("mode").unwrap_or("auto").to_ascii_lowercase().into();
+    let address = get("address").or_else(|| get("server")).map(Address::parse_host);
+    let port = s.and_then(|m| m.get("port")).and_then(json_port);
+    Ok(OutboundProtocol::Fluxcore(FluxcoreConfig {
+        mode,
+        address,
+        port,
+        sni: get("sni").map(Box::from),
+        wg_config: get("wgConfig").or_else(|| get("wg_config")).map(Box::from),
+    }))
+}
+
+fn parse_openrung(settings: Option<&Value>, _path: &str) -> R<OutboundProtocol> {
+    let s = settings.and_then(Value::as_object);
+    let get = |k: &str| {
+        s.and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let address = get("address").or_else(|| get("server")).map(Address::parse_host);
+    let port = s.and_then(|m| m.get("port")).and_then(json_port);
+    Ok(OutboundProtocol::OpenRung(OpenRungConfig {
+        relay: get("relay").unwrap_or("").into(),
+        address,
+        port,
+        upstream: get("upstream").map(Box::from),
+        sni: get("sni").map(Box::from),
     }))
 }
 
@@ -2859,28 +3459,6 @@ pub(crate) fn parse_amnezia_wireguard(settings: Option<&Value>, path: &str) -> R
         path,
     )?;
 
-    let amnezia_obj = settings
-        .get("amnezia")
-        .and_then(Value::as_object)
-        .unwrap_or(settings);
-    let cps_slot = |lower: &str, upper: &str| -> Option<Arc<str>> {
-        amnezia_obj
-            .get(lower)
-            .or_else(|| amnezia_obj.get(upper))
-            .or_else(|| settings.get(lower).or_else(|| settings.get(upper)))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Arc::from)
-    };
-    let cps = [
-        cps_slot("i1", "I1"),
-        cps_slot("i2", "I2"),
-        cps_slot("i3", "I3"),
-        cps_slot("i4", "I4"),
-        cps_slot("i5", "I5"),
-    ];
-
     Ok(OutboundProtocol::AmneziaWireguard(AmneziaWireguardConfig {
         has_wireguard: true,
         route: WarpRoute::WireGuard,
@@ -2908,7 +3486,6 @@ pub(crate) fn parse_amnezia_wireguard(settings: Option<&Value>, path: &str) -> R
         h2,
         h3,
         h4,
-        cps,
     }))
 }
 
@@ -3007,7 +3584,6 @@ pub(crate) fn parse_warp(settings: Option<&Value>, path: &str) -> R<OutboundProt
                 h2: header(2),
                 h3: header(3),
                 h4: header(4),
-                cps: [None, None, None, None, None],
                 reserved: [0; 3],
                 has_wireguard: false,
                 route,
@@ -3269,6 +3845,50 @@ fn parse_optional_wireguard_key(value: Option<&Value>, path: &str) -> R<Option<[
 
 /// Xray's `wireguard` inbound: `secretKey`, `peers` (`publicKey`,
 /// `preSharedKey`, `allowedIPs`, `keepAlive`, `email`) and `mtu`.
+/// One entry of a WireGuard inbound's `settings.peers`.
+fn parse_wireguard_peer(peer: &Value, peer_path: &str) -> R<WireGuardPeer> {
+    let allowed_ips = match peer.get("allowedIPs").and_then(Value::as_array) {
+        // Xray's default: the peer may use any address.
+        None => ["0.0.0.0/0", "::/0"]
+            .iter()
+            .filter_map(|text| routing::ipnet_lite::Cidr::parse(text))
+            .collect(),
+        Some(list) => list
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .and_then(routing::ipnet_lite::Cidr::parse)
+                    .ok_or_else(|| {
+                        format!("{peer_path}.allowedIPs has {entry} which is not a CIDR")
+                    })
+            })
+            .collect::<R<Vec<_>>>()?,
+    };
+    Ok(WireGuardPeer {
+        public_key: parse_wireguard_key(
+            peer.get("publicKey").and_then(Value::as_str),
+            &format!("{peer_path}.publicKey"),
+        )?,
+        preshared_key: parse_optional_wireguard_key(
+            peer.get("preSharedKey")
+                .or_else(|| peer.get("presharedKey")),
+            &format!("{peer_path}.preSharedKey"),
+        )?,
+        allowed_ips: allowed_ips.into_boxed_slice(),
+        keepalive: peer
+            .get("keepAlive")
+            .and_then(Value::as_u64)
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| u16::try_from(seconds).ok()),
+        email: peer
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|email| !email.is_empty())
+            .map(Arc::from),
+    })
+}
+
 fn parse_wireguard_inbound(settings: Option<&Value>, path: &str) -> R<WireGuardInboundConfig> {
     let settings = settings.ok_or_else(|| format!("{path}.settings is required for wireguard"))?;
     let secret_key = parse_wireguard_key(
@@ -3289,50 +3909,15 @@ fn parse_wireguard_inbound(settings: Option<&Value>, path: &str) -> R<WireGuardI
         .iter()
         .enumerate()
     {
-        let peer_path = format!("{path}.settings.peers[{index}]");
-        let allowed_ips = match peer.get("allowedIPs").and_then(Value::as_array) {
-            // Xray's default: the peer may use any address.
-            None => ["0.0.0.0/0", "::/0"]
-                .iter()
-                .filter_map(|text| routing::ipnet_lite::Cidr::parse(text))
-                .collect(),
-            Some(list) => list
-                .iter()
-                .map(|entry| {
-                    entry
-                        .as_str()
-                        .and_then(routing::ipnet_lite::Cidr::parse)
-                        .ok_or_else(|| {
-                            format!("{peer_path}.allowedIPs has {entry} which is not a CIDR")
-                        })
-                })
-                .collect::<R<Vec<_>>>()?,
-        };
-        peers.push(WireGuardPeer {
-            public_key: parse_wireguard_key(
-                peer.get("publicKey").and_then(Value::as_str),
-                &format!("{peer_path}.publicKey"),
-            )?,
-            preshared_key: parse_optional_wireguard_key(
-                peer.get("preSharedKey")
-                    .or_else(|| peer.get("presharedKey")),
-                &format!("{peer_path}.preSharedKey"),
-            )?,
-            allowed_ips: allowed_ips.into_boxed_slice(),
-            keepalive: peer
-                .get("keepAlive")
-                .and_then(Value::as_u64)
-                .filter(|seconds| *seconds > 0)
-                .and_then(|seconds| u16::try_from(seconds).ok()),
-            email: peer
-                .get("email")
-                .and_then(Value::as_str)
-                .filter(|email| !email.is_empty())
-                .map(Arc::from),
-        });
+        peers.push(parse_wireguard_peer(
+            peer,
+            &format!("{path}.settings.peers[{index}]"),
+        )?);
     }
-    if peers.is_empty() {
-        return Err(format!("{path}.settings.peers needs at least one peer"));
+    // An inbound that a panel fills with peers later may start with none;
+    // only a missing list is a mistake.
+    if settings.get("peers").and_then(Value::as_array).is_none() {
+        return Err(format!("{path}.settings.peers is required for wireguard"));
     }
     Ok(WireGuardInboundConfig {
         secret_key,
@@ -3604,28 +4189,7 @@ fn parse_amnezia_header(
 
 fn parse_hysteria2_inbound(settings: Option<&Value>, path: &str) -> R<Hysteria2InboundConfig> {
     let settings = settings.ok_or_else(|| format!("{path}.settings is required for hysteria2"))?;
-    let mut passwords = Vec::new();
-    if let Some(password) = settings.get("password").and_then(Value::as_str) {
-        if password.is_empty() {
-            return Err(format!("{path}.settings.password must not be empty"));
-        }
-        passwords.push(password.into());
-    }
-    if let Some(users) = settings.get("users").and_then(Value::as_array) {
-        for (index, user) in users.iter().enumerate() {
-            let password = user
-                .get("password")
-                .and_then(Value::as_str)
-                .filter(|password| !password.is_empty())
-                .ok_or_else(|| format!("{path}.settings.users[{index}].password is required"))?;
-            passwords.push(password.into());
-        }
-    }
-    if passwords.is_empty() {
-        return Err(format!(
-            "{path}.settings.password or settings.users is required for hysteria2"
-        ));
-    }
+    let (passwords, emails) = parse_password_accounts(settings, path, "hysteria2")?;
     let obfs_password = match settings.get("obfs").filter(|obfs| !obfs.is_null()) {
         Some(obfs) => {
             let kind = obfs
@@ -3647,7 +4211,8 @@ fn parse_hysteria2_inbound(settings: Option<&Value>, path: &str) -> R<Hysteria2I
         None => None,
     };
     Ok(Hysteria2InboundConfig {
-        passwords: passwords.into_boxed_slice(),
+        passwords,
+        emails,
         obfs_password,
         masquerade: parse_hysteria_masquerade(settings.get("masquerade"), path)?,
     })
@@ -3715,20 +4280,32 @@ fn parse_hysteria_masquerade(value: Option<&Value>, path: &str) -> R<Option<Hyst
 
 fn parse_tuic_inbound(settings: Option<&Value>, path: &str) -> R<TuicInboundConfig> {
     let settings = settings.ok_or_else(|| format!("{path}.settings is required for tuic"))?;
-    let uuid = settings
-        .get("uuid")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{path}.settings.uuid is required for tuic"))
-        .and_then(crate::share_link::parse_uuid)
-        .map_err(|error| format!("{path}.settings.uuid: {error}"))?;
-    let password = settings
-        .get("password")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("{path}.settings.password is required for tuic"))?;
+    let mut users = Vec::new();
+    // The one account at the top level, as Zray first read TUIC.
+    if settings.get("uuid").is_some() || settings.get("password").is_some() {
+        users.push(parse_tuic_user(settings, &format!("{path}.settings"))?);
+    }
+    let listed = settings
+        .get("users")
+        .or_else(|| settings.get("clients"))
+        .and_then(Value::as_array);
+    for (index, user) in listed.into_iter().flatten().enumerate() {
+        users.push(parse_tuic_user(
+            user,
+            &format!("{path}.settings.users[{index}]"),
+        )?);
+    }
+    if users.is_empty() && listed.is_none() {
+        return Err(format!(
+            "{path}.settings.uuid and password, or settings.users, are required for tuic"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if users.iter().any(|user| !seen.insert(user.uuid)) {
+        return Err(format!("{path}.settings: two TUIC accounts share a uuid"));
+    }
     Ok(TuicInboundConfig {
-        uuid,
-        password: password.into(),
+        users: users.into_boxed_slice(),
     })
 }
 
@@ -3868,6 +4445,7 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
         "raw" | "tcp" => Transport::Raw,
         "ws" => Transport::WebSocket(parse_ws(v.get("wsSettings"))),
         "httpupgrade" => Transport::HttpUpgrade(parse_ws(v.get("httpupgradeSettings"))),
+        "webtunnel" => Transport::WebTunnel(parse_ws(v.get("webtunnelSettings"))),
         "grpc" => Transport::Grpc(parse_grpc(v.get("grpcSettings"))),
         "xhttp" | "splithttp" => Transport::Xhttp(parse_xhttp(xhttp_settings(v), v, path)?),
         other => {
@@ -3923,7 +4501,6 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
                 "echForceQuery",
                 "echSockopt",
                 "ocspStapling",
-                "useSystemCA",
                 "buildChain",
                 "oneTimeLoading",
             ] {
@@ -3939,6 +4516,10 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
             }
             let allow_insecure = t
                 .and_then(|t| t.get("allowInsecure"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let use_system_ca = t
+                .and_then(|t| t.get("useSystemCA"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let ech = parse_ech_config(t, path)?;
@@ -3958,6 +4539,7 @@ fn parse_stream(v: &Value, path: &str, out: &mut ParseOutput) -> R<StreamSetting
                 format!("{path}.streamSettings.tlsSettings.pinnedPeerCertSha256: {error}")
             })?;
             Security::Tls(TlsConfig {
+                use_system_ca,
                 trusted_roots,
                 pinned_cert_sha256,
                 verify_names: match t.and_then(|t| t.get("verifyPeerCertByName")) {
@@ -4218,6 +4800,7 @@ pub(crate) fn host_from_server_name(transport: &mut Transport, security: &Securi
     };
     if let Transport::WebSocket(config)
     | Transport::HttpUpgrade(config)
+    | Transport::WebTunnel(config)
     | Transport::Xhttp(config) = transport
     {
         if config.host.is_none() {
@@ -4775,6 +5358,16 @@ pub(crate) fn fragment_from_finalmask(text: &str) -> Option<Evasion> {
 fn parse_finalmask(v: &Value, path: &str) -> R<Evasion> {
     let mut ev = Evasion::default();
 
+    if let Some(preset) = v
+        .get("shapingPreset")
+        .or_else(|| v.get("shaping_preset"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("none"))
+    {
+        ev.shaping_preset = Some(Box::from(preset.to_ascii_lowercase()));
+    }
+
     if let Some(tcp) = v.get("tcp").and_then(Value::as_array) {
         for (i, entry) in tcp.iter().enumerate() {
             let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
@@ -5046,6 +5639,17 @@ fn parse_quic_params(v: &Value, path: &str) -> R<QuicParams> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         max_incoming_streams: number("maxIncomingStreams", 8, u32::MAX as u64)?,
+        // Xray has no such key; sing-box spells the inverse for Hysteria2.
+        // Absent means on, so a config written for Xray gets the disguise.
+        chrome_parrot: v
+            .get("chromeParrot")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                v.get("disableChromeParrot")
+                    .and_then(Value::as_bool)
+                    .map(|off| !off)
+            })
+            .unwrap_or(true),
     })
 }
 
@@ -6361,6 +6965,57 @@ pub(crate) fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// A server inbound with no account yet compiles and admits nobody until
+    /// one is added: the normal state of an inbound a panel just made.
+    #[test]
+    fn server_inbounds_may_start_without_accounts() {
+        for (protocol, settings) in [
+            (
+                "vless",
+                serde_json::json!({"clients": [], "decryption": "none"}),
+            ),
+            ("vmess", serde_json::json!({"clients": []})),
+            ("trojan", serde_json::json!({"clients": []})),
+            (
+                "shadowsocks",
+                serde_json::json!({"method": "aes-256-gcm", "clients": []}),
+            ),
+        ] {
+            let config = serde_json::json!({
+                "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 1, "protocol": protocol, "settings": settings}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            });
+            compile_config(&config, zero_core::GenerationId(1))
+                .unwrap_or_else(|error| panic!("{protocol}: {error}"));
+        }
+    }
+
+    /// The certificate-TLS inbounds too, given their TLS block.
+    #[test]
+    fn tls_inbounds_may_start_without_accounts() {
+        for protocol in ["hysteria2", "tuic", "anytls"] {
+            let config = serde_json::json!({
+                "inbounds": [{
+                    "tag": "in", "listen": "127.0.0.1", "port": 1, "protocol": protocol,
+                    "settings": {"users": []},
+                    "streamSettings": {"security": "tls", "tlsSettings": {"certificates": [
+                        {"certificate": ["-----BEGIN CERTIFICATE-----"], "key": ["-----BEGIN PRIVATE KEY-----"]}
+                    ]}},
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            });
+            compile_config(&config, zero_core::GenerationId(1))
+                .unwrap_or_else(|error| panic!("{protocol}: {error}"));
+            // Without the list at all it is still a mistake.
+            let mut missing = config.clone();
+            missing["inbounds"][0]["settings"] = serde_json::json!({});
+            assert!(
+                compile_config(&missing, zero_core::GenerationId(1)).is_err(),
+                "{protocol}"
+            );
+        }
+    }
+
     #[test]
     fn hex_with_non_ascii_text_is_an_error_not_a_panic() {
         assert!(parse_hex("a…").is_err());
@@ -7011,6 +7666,18 @@ mod tests {
             warp_outbound(empty).unwrap().hybrid,
             HybridMode::ServerFirst
         );
+    }
+
+    #[test]
+    fn a_chain_profile_must_be_expanded_before_it_is_an_outbound() {
+        let config = serde_json::json!({
+            "outbounds": [{"tag": "proxy", "link": "chain://profile/invalid"}]
+        });
+        let error = match parse_config(&config) {
+            Ok(_) => panic!("a chain cannot be reduced to its exit outbound"),
+            Err(error) => error,
+        };
+        assert!(error.contains("pass it through the profile builder"), "{error}");
     }
 
     #[test]
@@ -7802,8 +8469,10 @@ mod tests {
         assert_eq!(wg.peers[1].preshared_key, Some([4; 32]));
         // The key must never reach a log through the debug form.
         assert!(!format!("{wg:?}").contains(&key(1)));
+        // A panel's inbound starts with no peers and gets them at run time.
+        assert!(parse_config(&config(serde_json::json!([]))).is_ok());
         for bad in [
-            serde_json::json!([]),
+            serde_json::Value::Null,
             serde_json::json!([{"publicKey": "not-a-key"}]),
             serde_json::json!([{"publicKey": key(2), "allowedIPs": ["nope"]}]),
         ] {
@@ -8205,28 +8874,56 @@ mod tests {
     }
 
     #[test]
-    fn a_psiphon_outbound_parses_both_settings_shapes() {
-        let (config, _) = parse_config(&serde_json::json!({
-            "outbounds": [{"protocol": "psiphon"}]
-        }))
-        .unwrap();
-        match &config.outbounds[0].protocol {
-            OutboundProtocol::Psiphon(p) => {
-                assert_eq!(p.port, None);
-                assert_eq!(p.address.to_string(), "127.0.0.1");
-            }
-            other => panic!("expected psiphon, got {other:?}"),
-        }
+    fn a_psiphon_outbound_parses_signed_entries_and_engine_settings() {
+        let entry = serde_json::json!({
+            "ipAddress": "192.0.2.10",
+            "region": "US",
+            "sshPort": 22,
+            "sshUsername": "user",
+            "sshPassword": "secret",
+            "sshObfuscatedKey": "obfuscated",
+            "sshHostKey": "host-key"
+        });
         let (config, _) = parse_config(&serde_json::json!({
             "outbounds": [{
-                "protocol": "aether",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}
+                "protocol": "psiphon",
+                "settings": {
+                    "serverEntries": [entry],
+                    "protocols": ["OSSH"],
+                    "egressRegion": "US",
+                    "tunnelPoolSize": 8
+                }
+            }]
+        }))
+        .unwrap();
+        let OutboundProtocol::Psiphon(psiphon) = &config.outbounds[0].protocol else {
+            panic!("expected Psiphon protocol")
+        };
+        assert_eq!(psiphon.protocols.len(), 1);
+        assert_eq!(psiphon.protocols[0].as_ref(), "OSSH");
+        assert_eq!(psiphon.egress_region.as_deref(), Some("US"));
+        assert_eq!(psiphon.tunnel_pool_size, 8);
+        assert_eq!(
+            psiphon.to_settings()["protocols"],
+            serde_json::json!(["OSSH"])
+        );
+
+        let (config, _) = parse_config(&serde_json::json!({
+            "outbounds": [{
+                "protocol": "psiphon",
+                "settings": {
+                    "serverEntries": [],
+                    "remoteServerListUrls": ["https://lists.example.test/servers"],
+                    "serverEntrySignaturePublicKey": "dGVzdA=="
+                }
             }]
         }))
         .unwrap();
         assert!(matches!(
             &config.outbounds[0].protocol,
-            OutboundProtocol::Psiphon(p) if p.port == Some(1080)
+            OutboundProtocol::Psiphon(psiphon)
+                if psiphon.server_entries.as_ref() == "[]"
+                    && psiphon.remote_server_list_urls.len() == 1
         ));
     }
 }

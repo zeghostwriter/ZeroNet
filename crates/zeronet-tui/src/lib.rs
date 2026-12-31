@@ -11,6 +11,7 @@ pub mod diagnostics;
 pub mod dragselect;
 pub mod effects;
 pub mod elevate;
+pub mod engines_ui;
 pub mod evidence;
 pub mod finder;
 pub mod globe;

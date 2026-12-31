@@ -23,6 +23,8 @@ members = [
     "crates/zero-tor",
     "crates/zero-masterdns",
     "crates/zero-provision",
+    "crates/zero-psiphon",
+    "crates/zero-engines",
     "crates/zero-vpn",
     # Allocation counts for the framed read paths. A workspace member so it
     # resolves the same dependency versions as the code it measures, and so its
@@ -61,6 +63,8 @@ zeronet-tui = { path = "crates/zeronet-tui", version = "0.1.0" }
 zero-tor = { path = "crates/zero-tor", version = "0.1.0" }
 zero-masterdns = { path = "crates/zero-masterdns", version = "0.1.0" }
 zero-provision = { path = "crates/zero-provision", version = "0.1.0" }
+zero-psiphon = { path = "crates/zero-psiphon", version = "0.1.0" }
+zero-engines = { path = "crates/zero-engines", version = "0.1.0" }
 zero-vpn = { path = "crates/zero-vpn", version = "0.1.0" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal"] }
@@ -69,6 +73,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "aws-
 rustls-pki-types = "1"
 ring = "0.17"
 webpki-roots = "1"
+rustls-native-certs = "0.8"
 bytes = "1"
 blake3 = "1"
 futures = "0.3"
@@ -131,6 +136,9 @@ lz4_flex = { version = "0.11", default-features = false, features = ["safe-encod
 # a job only a server does.
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 zeroize = "1"
+# The embedded Psiphon client needs SSH with legacy RSA host-key support.
+russh = { version = "0.64", default-features = false, features = ["ring", "rsa"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 # Optimised for size: on the SOCKS/TLS path the time goes into the crypto
 # (hand-written assembly in ring/aws-lc) and the kernel, and the benchmark in

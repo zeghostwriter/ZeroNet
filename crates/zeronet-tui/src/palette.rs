@@ -115,6 +115,12 @@ pub const ENTRIES: &[Entry] = &[
         &["selftest", "self test", "repair", "doctor", "check"],
     ),
     e(
+        Command::GoEngines,
+        "Go to Engines",
+        "9",
+        &["engine", "auto", "masque", "psiphon", "warp", "direct", "tor", "outline"],
+    ),
+    e(
         Command::RunDiagnostics,
         "Run diagnostics",
         "",

@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bytes::BufMut;
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::duplex;
 use tokio::time::{timeout, Duration, Instant};
 use zero_core::{boxed, BoxStream, Destination};
@@ -55,9 +55,13 @@ async fn connect_quic(
     tls: &zero_security::TlsParams,
 ) -> Result<(h3_quinn::quinn::Endpoint, h3_quinn::quinn::Connection), String> {
     let (endpoint, tls) = tls_client_config(addrs, tls)?;
-    let connection =
-        crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, "TUIC QUIC")
-            .await?;
+    let connection = crate::relay::connect_quic_endpoint(
+        &endpoint,
+        addrs,
+        &tls.server_name,
+        "TUIC QUIC",
+    )
+    .await?;
     Ok((endpoint, connection))
 }
 
@@ -92,15 +96,12 @@ async fn authenticate(
     Ok(())
 }
 
+/// Read a client's AUTH and check it against `users`. Returns the UUID that
+/// logged in.
 async fn authenticate_server(
     connection: &h3_quinn::quinn::Connection,
-    uuid: &[u8; 16],
-    password: &str,
-) -> Result<(), String> {
-    let mut expected = [0u8; 32];
-    connection
-        .export_keying_material(&mut expected, uuid, password.as_bytes())
-        .map_err(|error| format!("TUIC key export: {error:?}"))?;
+    users: &[([u8; 16], Box<str>)],
+) -> Result<[u8; 16], String> {
     let mut stream = connection
         .accept_uni()
         .await
@@ -118,9 +119,13 @@ async fn authenticate_server(
         .read_exact(&mut specified_uuid)
         .await
         .map_err(|error| format!("TUIC auth UUID: {error}"))?;
-    if &specified_uuid != uuid {
+    let Some((uuid, password)) = users.iter().find(|(uuid, _)| *uuid == specified_uuid) else {
         return Err("TUIC UUID authentication failed".into());
-    }
+    };
+    let mut expected = [0u8; 32];
+    connection
+        .export_keying_material(&mut expected, uuid, password.as_bytes())
+        .map_err(|error| format!("TUIC key export: {error:?}"))?;
     let mut token = [0u8; 32];
     stream
         .read_exact(&mut token)
@@ -129,7 +134,7 @@ async fn authenticate_server(
     if token != expected {
         return Err("TUIC token authentication failed".into());
     }
-    Ok(())
+    Ok(*uuid)
 }
 
 fn encode_address(destination: &Destination) -> Result<Vec<u8>, String> {
@@ -269,10 +274,10 @@ struct PacketFragment {
     fragment_total: u8,
     fragment_id: u8,
     destination: Option<Destination>,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
-type ReassembledPacket = (u16, u16, Destination, Vec<u8>);
+type ReassembledPacket = (u16, u16, Destination, Bytes);
 
 fn decode_packet_fragment(data: &[u8]) -> Result<PacketFragment, String> {
     if data.len() < 10 || data[0] != VERSION || data[1] != PACKET {
@@ -303,8 +308,8 @@ fn decode_packet_fragment(data: &[u8]) -> Result<PacketFragment, String> {
         .ok_or_else(|| "TUIC packet length overflow".to_string())?;
     let payload = data
         .get(offset..end)
-        .ok_or_else(|| "TUIC packet payload is truncated".to_string())?
-        .to_vec();
+        .ok_or_else(|| "TUIC packet payload is truncated".to_string())?;
+    let payload = Bytes::copy_from_slice(payload);
     if end != data.len() {
         return Err("TUIC packet has trailing bytes".into());
     }
@@ -323,7 +328,7 @@ struct PacketReassembler {
     packet: u16,
     fragment_total: u8,
     destination: Option<Destination>,
-    received: Vec<Option<Vec<u8>>>,
+    received: Vec<Option<Bytes>>,
     received_count: u8,
     payload_len: usize,
 }
@@ -376,32 +381,44 @@ impl PacketReassembler {
             .destination
             .take()
             .ok_or_else(|| "TUIC packet completed without a destination".to_string())?;
-        let mut payload = Vec::with_capacity(self.payload_len);
+        // One buffer for the joined datagram: every fragment is copied into it
+        // exactly once, then the buffer is handed out cheaply as a `Bytes`.
+        let mut payload = BytesMut::with_capacity(self.payload_len);
         for fragment in &mut self.received {
             payload.extend_from_slice(
                 fragment
                     .take()
                     .ok_or_else(|| "TUIC packet has a missing fragment".to_string())?
-                    .as_slice(),
+                    .as_ref(),
             );
         }
-        Ok(Some((self.association, self.packet, destination, payload)))
+        Ok(Some((
+            self.association,
+            self.packet,
+            destination,
+            payload.freeze(),
+        )))
     }
 }
 
+/// A CONNECT stream or PACKET, with the UUID its connection logged in with:
+/// the server checks that it is still a valid one, since a connection
+/// outlives any change to the accounts.
 pub enum Accepted {
     Tcp {
         stream: BoxStream,
         destination: Destination,
         peer: SocketAddr,
+        uuid: [u8; 16],
     },
     Udp {
         connection: h3_quinn::quinn::Connection,
         association: u16,
         packet: u16,
         destination: Destination,
-        payload: Vec<u8>,
+        payload: Bytes,
         peer: SocketAddr,
+        uuid: [u8; 16],
     },
 }
 
@@ -410,7 +427,20 @@ pub fn encode_packet(
     packet: u16,
     destination: &Destination,
     payload: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<Bytes, String> {
+    encode_packet_bytes(association, packet, destination, payload)
+}
+
+/// Same frame as [`encode_packet`], kept as a separate entry point for callers
+/// that will send the bytes as-is (a QUIC datagram or a stream write) and
+/// want to avoid copying them into another `Vec` first. The returned buffer
+/// holds exactly one writeable allocation with no spare capacity.
+pub fn encode_packet_bytes(
+    association: u16,
+    packet: u16,
+    destination: &Destination,
+    payload: &[u8],
+) -> Result<Bytes, String> {
     if destination.network != zero_core::Network::Udp {
         return Err("TUIC packet response requires a UDP destination".into());
     }
@@ -418,7 +448,7 @@ pub fn encode_packet(
         return Err("TUIC packet payload is too large".into());
     }
     let address = encode_address(destination)?;
-    let mut output = Vec::with_capacity(10 + address.len() + payload.len());
+    let mut output = BytesMut::with_capacity(10 + address.len() + payload.len());
     output.put_u8(VERSION);
     output.put_u8(PACKET);
     output.put_u16(association);
@@ -428,7 +458,7 @@ pub fn encode_packet(
     output.put_u16(payload.len() as u16);
     output.extend_from_slice(&address);
     output.extend_from_slice(payload);
-    Ok(output)
+    Ok(output.freeze())
 }
 
 /// Encode one TUIC PACKET message, splitting it at the negotiated QUIC
@@ -579,7 +609,7 @@ pub async fn exchange_udp(
     password: &str,
     destination: &Destination,
     payload: &[u8],
-) -> Result<(Destination, Vec<u8>), String> {
+) -> Result<(Destination, Bytes), String> {
     if destination.network != zero_core::Network::Udp {
         return Err("TUIC packet exchange requires a UDP destination".into());
     }
@@ -590,7 +620,7 @@ pub async fn exchange_udp(
     for attempt in 0..2 {
         let (key, pooled) = pooled(addrs, tls, uuid, password).await?;
         match packet_on(&pooled, destination, payload).await {
-            Ok(response) => return Ok(response),
+            Ok((destination, response)) => return Ok((destination, response)),
             Err((error, retry)) => {
                 if retry && attempt == 0 {
                     crate::quic_pool::evict(&key, &pooled);
@@ -618,7 +648,7 @@ async fn packet_on(
     pooled: &std::sync::Arc<crate::quic_pool::Pooled>,
     destination: &Destination,
     payload: &[u8],
-) -> Result<(Destination, Vec<u8>), (String, bool)> {
+) -> Result<(Destination, Bytes), (String, bool)> {
     let connection = &pooled.connection;
     let max_datagram = connection.max_datagram_size().ok_or_else(|| {
         (
@@ -717,14 +747,13 @@ impl Acceptor {
 
     /// Wait for the next CONNECT stream or PACKET. `Err` reports one rejected
     /// connection or request and is not fatal; `Ok(None)` means the endpoint
-    /// closed. The credentials apply to connections accepted from this call
-    /// on.
+    /// closed. `users` (UUID and password each) apply to connections accepted
+    /// from this call on.
     pub async fn accept(
         &mut self,
-        uuid: &[u8; 16],
-        password: &str,
+        users: &Arc<[([u8; 16], Box<str>)]>,
     ) -> Result<Option<Accepted>, String> {
-        let credentials: Arc<([u8; 16], Box<str>)> = Arc::new((*uuid, password.into()));
+        let credentials = Arc::clone(users);
         loop {
             tokio::select! {
                 biased;
@@ -751,20 +780,20 @@ impl Acceptor {
 
 async fn serve_connection(
     incoming: h3_quinn::quinn::Incoming,
-    credentials: Arc<([u8; 16], Box<str>)>,
+    credentials: Arc<[([u8; 16], Box<str>)]>,
     out: tokio::sync::mpsc::Sender<Result<Accepted, String>>,
 ) {
     let authenticated = timeout(SERVER_AUTH_TIMEOUT, async {
         let connection = incoming
             .await
             .map_err(|error| format!("TUIC QUIC handshake: {error}"))?;
-        authenticate_server(&connection, &credentials.0, &credentials.1).await?;
-        Ok::<_, String>(connection)
+        let uuid = authenticate_server(&connection, &credentials).await?;
+        Ok::<_, String>((connection, uuid))
     })
     .await
     .unwrap_or_else(|_| Err("TUIC handshake or authentication timed out".into()));
-    let connection = match authenticated {
-        Ok(connection) => connection,
+    let (connection, uuid) = match authenticated {
+        Ok(authenticated) => authenticated,
         Err(error) => {
             let _ = out.send(Err(error)).await;
             return;
@@ -781,10 +810,12 @@ async fn serve_connection(
                 };
                 let out = out.clone();
                 tokio::spawn(async move {
-                    let accepted =
-                        timeout(SERVER_REQUEST_TIMEOUT, accept_connect_stream(send, recv, peer))
-                            .await
-                            .unwrap_or_else(|_| Err("TUIC CONNECT header timed out".into()));
+                    let accepted = timeout(
+                        SERVER_REQUEST_TIMEOUT,
+                        accept_connect_stream(send, recv, peer, uuid),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err("TUIC CONNECT header timed out".into()));
                     let _ = out.send(accepted).await;
                 });
             }
@@ -819,6 +850,7 @@ async fn serve_connection(
                     destination,
                     payload,
                     peer,
+                    uuid,
                 };
                 if out.send(Ok(accepted)).await.is_err() {
                     return;
@@ -888,6 +920,7 @@ async fn accept_connect_stream(
     send: h3_quinn::quinn::SendStream,
     mut recv: h3_quinn::quinn::RecvStream,
     peer: SocketAddr,
+    uuid: [u8; 16],
 ) -> Result<Accepted, String> {
     let mut command = [0u8; 2];
     recv.read_exact(&mut command)
@@ -909,6 +942,7 @@ async fn accept_connect_stream(
         stream: boxed(app),
         destination,
         peer,
+        uuid,
     })
 }
 
@@ -943,7 +977,7 @@ mod tests {
         let fragment = decode_packet_fragment(&encoded).unwrap();
         assert_eq!((fragment.association, fragment.packet), (7, 9));
         assert_eq!(fragment.destination, Some(destination));
-        assert_eq!(fragment.payload, b"query");
+        assert_eq!(&fragment.payload[..], b"query");
     }
 
     #[test]
@@ -957,7 +991,7 @@ mod tests {
             .expect("a lone fragment completes immediately");
         assert_eq!((association, packet), (7, 9));
         assert_eq!(decoded, destination);
-        assert_eq!(payload, b"query");
+        assert_eq!(&payload[..], b"query");
         // The fast path must not leave reassembly state behind.
         assert!(state.is_empty());
     }
@@ -982,7 +1016,7 @@ mod tests {
             {
                 assert_eq!((association, packet), (7, 9));
                 assert_eq!(decoded, destination);
-                assert_eq!(actual, payload);
+                assert_eq!(&actual[..], payload);
             }
         }
         assert_eq!(reassembler.received_count, reassembler.fragment_total);
@@ -1014,7 +1048,7 @@ mod tests {
         assert_eq!(done.len(), 2);
         assert!(state.is_empty(), "completed packets must be released");
         let first = done.iter().find(|p| p.1 == 9).unwrap();
-        assert_eq!(first.3, payload);
+        assert_eq!(&first.3[..], payload);
 
         // Starting fragments of many packets cannot grow the state unbounded.
         for id in 0..(MAX_REASSEMBLIES as u16 + 10) {

@@ -30,6 +30,7 @@ use zero_config::dns::{
 use zero_config::routing::{DomainPattern, IpPattern};
 use zero_core::Address;
 
+pub mod gamedns;
 mod hide;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);

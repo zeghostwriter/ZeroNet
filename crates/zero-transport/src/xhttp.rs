@@ -2928,8 +2928,8 @@ async fn h3_connect(
     let mut endpoint = crate::relay::protected_client_endpoint(bind)
         .map_err(|error| format!("{label} endpoint: {error}"))?;
     endpoint.set_default_client_config(client_config);
-    let connection =
-        crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, label).await?;
+    let connection = crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, label)
+        .await?;
     Ok((endpoint, connection))
 }
 

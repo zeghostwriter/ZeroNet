@@ -32,14 +32,16 @@ use crate::v2rayn::{self, V2RayNCol, V2RayNFilter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Home,
+    Engines,
     Profiles,
     Activity,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [(Tab, &'static str); 4] = [
+    pub const ALL: [(Tab, &'static str); 5] = [
         (Tab::Home, "Home"),
+        (Tab::Engines, "Engines"),
         (Tab::Profiles, "Profiles"),
         (Tab::Activity, "Activity"),
         (Tab::Settings, "Settings"),
@@ -48,9 +50,10 @@ impl Tab {
     fn index(self) -> usize {
         match self {
             Tab::Home => 0,
-            Tab::Profiles => 1,
-            Tab::Activity => 2,
-            Tab::Settings => 3,
+            Tab::Engines => 1,
+            Tab::Profiles => 2,
+            Tab::Activity => 3,
+            Tab::Settings => 4,
         }
     }
 }
@@ -178,7 +181,8 @@ pub struct App {
     pub(crate) dt: f32,
     pub(crate) last_clock: f32,
     pub(crate) page_in: f32,
-    pub(crate) nav_glow: [f32; 4],
+    pub(crate) nav_glow: [f32; 5],
+    pub(crate) engines: crate::engines_view::EnginesViewState,
 
     pub(crate) worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerMsg>,
     pub(crate) worker_rx: tokio::sync::mpsc::UnboundedReceiver<WorkerMsg>,
@@ -268,7 +272,7 @@ impl App {
         let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
         let now = Instant::now();
 
-        let mut nav_glow = [0.0f32; 4];
+        let mut nav_glow = [0.0f32; 5];
         nav_glow[launch.tab.index()] = 1.0;
 
         let mut app = Self {
@@ -304,6 +308,7 @@ impl App {
             last_clock: 0.0,
             page_in: 1.0,
             nav_glow,
+            engines: crate::engines_view::EnginesViewState::default(),
             worker_tx,
             worker_rx,
             ping_in_flight: 0,
@@ -1529,7 +1534,7 @@ impl App {
                     }
                     ui.add_space(20.0);
 
-                    let labels = ["Home", "Nodes", "Live", "Setup"];
+                    let labels = ["Home", "Engines", "Nodes", "Live", "Setup"];
                     for (idx, (tab, _)) in Tab::ALL.iter().enumerate() {
                         let selected = self.tab == *tab;
                         let glow = self.nav_glow[idx];
@@ -3499,7 +3504,8 @@ impl App {
                     0 => egui::Key::Num1,
                     1 => egui::Key::Num2,
                     2 => egui::Key::Num3,
-                    _ => egui::Key::Num4,
+                    3 => egui::Key::Num4,
+                    _ => egui::Key::Num5,
                 };
                 if ctx.input(|i| i.key_pressed(key)) {
                     self.goto(*tab);
@@ -3550,6 +3556,13 @@ impl App {
                         }
                         match self.tab {
                             Tab::Home => self.home(ui, ctx),
+                            Tab::Engines => {
+                                crate::engines_view::draw_engines(
+                                    ui,
+                                    self.tokens,
+                                    &mut self.engines,
+                                );
+                            }
                             Tab::Profiles => self.profiles(ui, ctx),
                             Tab::Activity => {
                                 egui::ScrollArea::vertical()
@@ -3882,6 +3895,16 @@ fn nav_glyph(painter: &egui::Painter, tab: Tab, center: Pos2, color: Color32) {
             painter.line_segment([bl, tl], stroke);
             painter.line_segment([tl, tr], stroke);
             painter.line_segment([tr, br], stroke);
+        }
+        Tab::Engines => {
+            // Grid of 4 engine tiles.
+            for (dx, dy) in [(-4.2f32, -4.2f32), (4.2, -4.2), (-4.2, 4.2), (4.2, 4.2)] {
+                let rect = Rect::from_center_size(
+                    Pos2::new(center.x + dx, center.y + dy),
+                    Vec2::new(6.2, 6.2),
+                );
+                painter.rect_stroke(rect, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
         }
         Tab::Profiles => {
             // Two stacked servers with status dots.

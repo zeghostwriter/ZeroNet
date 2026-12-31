@@ -22,6 +22,8 @@ pub enum Transport {
     WebSocket(WebSocketConfig),
     HttpUpgrade(WebSocketConfig),
     Grpc(WebSocketConfig),
+    /// WebTunnel HTTP-upgrade covert stream over TLS.
+    WebTunnel(WebSocketConfig),
     /// XHTTP over HTTP/1.1, HTTP/2, or HTTP/3. HTTP/1.1 and HTTP/2 support the
     /// packet-up and stream-up split modes implemented by the carrier; HTTP/3
     /// supports stream-one, stream-up, and packet-up request streams.
@@ -35,6 +37,7 @@ impl Transport {
             Transport::WebSocket(_) => "ws",
             Transport::HttpUpgrade(_) => "httpupgrade",
             Transport::Grpc(_) => "grpc",
+            Transport::WebTunnel(_) => "webtunnel",
             Transport::Xhttp(_) => "xhttp",
         }
     }
@@ -51,11 +54,13 @@ impl Transport {
             // A WebSocket carrier hands back an HTTP wrapper, not the security
             // connection Vision needs to splice into, and Xray refuses REALITY
             // over WebSocket.
-            Transport::WebSocket(_) | Transport::HttpUpgrade(_) => CarrierCapabilities {
-                preserves_direct_stream: false,
-                supports_reality: false,
-                supports_vision: false,
-            },
+            Transport::WebSocket(_) | Transport::HttpUpgrade(_) | Transport::WebTunnel(_) => {
+                CarrierCapabilities {
+                    preserves_direct_stream: false,
+                    supports_reality: false,
+                    supports_vision: false,
+                }
+            }
             // gRPC is HTTP/2, which REALITY carries as it carries XHTTP's:
             // Xray accepts REALITY over TCP, XHTTP and gRPC.
             Transport::Grpc(_) => CarrierCapabilities {
@@ -176,6 +181,9 @@ pub struct TlsConfig {
     /// Xray's `allowInsecure`: accept any certificate. Set only by a link or
     /// config that asks for it, never by default.
     pub allow_insecure: bool,
+    /// Xray's `useSystemCA`: also trust the operating system's roots. Off by
+    /// default so a deployment behaves the same on every machine.
+    pub use_system_ca: bool,
     /// Explicit ECH configuration and the inner SNI to encrypt. The outer
     /// public name is carried by the ECHConfigList itself.
     pub ech: Option<EchConfig>,
@@ -322,7 +330,6 @@ impl Fingerprint {
 const XRAY_PROFILE_NAMES: &[&str] = &[
     "hellochrome_auto",
     "hellochrome_133",
-    "hellochrome_155",
     "hellofirefox_auto",
     "hellofirefox_148",
     "hellosafari_auto",
@@ -420,6 +427,9 @@ pub struct Evasion {
     /// Optional keepalive shaping for a network that resets flows on a time
     /// threshold rather than a byte threshold (PLAN-01 §5.2).
     pub keepalive: Option<KeepaliveConfig>,
+    /// Optional named ClientHello shaping preset (`s01`..=`s12`) for direct/freedom
+    /// and TLS-bearing outbounds.
+    pub shaping_preset: Option<Box<str>>,
 }
 
 impl Evasion {
@@ -433,6 +443,7 @@ impl Evasion {
             || !self.udp_noise.is_empty()
             || self.sni_desync.is_some()
             || self.keepalive.is_some()
+            || self.shaping_preset.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -444,6 +455,7 @@ impl Evasion {
             && self.quic.is_none()
             && self.sni_desync.is_none()
             && self.keepalive.is_none()
+            && self.shaping_preset.is_none()
     }
 }
 
@@ -486,8 +498,9 @@ pub enum QuicCongestion {
     ForceBrutal,
 }
 
-/// Xray's `finalmask.quicParams`. Every field unset means "as before".
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Xray's `finalmask.quicParams`. Every field unset means "as before", except
+/// `chrome_parrot`, which defaults on (see its field).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuicParams {
     pub congestion: QuicCongestion,
     /// Bytes per second the client may send at under brutal; 0 = unlimited
@@ -503,6 +516,31 @@ pub struct QuicParams {
     pub keep_alive_secs: Option<u32>,
     pub disable_mtu_discovery: bool,
     pub max_incoming_streams: Option<u32>,
+    /// Start the QUIC handshake from Chrome's parameters (windows, stream
+    /// limits, idle timeout, MTU). On by default, as in sing-box 1.14: the
+    /// Initial carries them in clear and a DPI that fingerprints QUIC by
+    /// them otherwise recognises a proxy. Windows this config names still
+    /// win. Off leaves quinn's own numbers.
+    pub chrome_parrot: bool,
+}
+
+impl Default for QuicParams {
+    fn default() -> Self {
+        Self {
+            congestion: QuicCongestion::default(),
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            init_stream_window: None,
+            max_stream_window: None,
+            init_connection_window: None,
+            max_connection_window: None,
+            max_idle_secs: None,
+            keep_alive_secs: None,
+            disable_mtu_discovery: false,
+            max_incoming_streams: None,
+            chrome_parrot: true,
+        }
+    }
 }
 
 /// Shaping for a flow-timeout policy: keep an idle carrier from looking
@@ -684,8 +722,8 @@ impl FragmentConfig {
     ///
     /// A filter that reads the server name out of the first record of a
     /// connection finds a record with nothing in it and lets the rest go.
-    /// Measured 2026-10-07 on an Iranian mobile network (Zi-Tel) against
-    /// Cloudflare's edge: names that are dropped as is (`api.cloudflareclient.com`,
+    /// Measured 2026-10-07 from Tehran (Zi-Tel) against Cloudflare's edge:
+    /// names that are dropped as is (`api.cloudflareclient.com`,
     /// `*.pages.dev`) completed the handshake 2 of 2 this way, while TCP
     /// segments of 40 bytes and plain record re-framing got 0 of 2. It costs
     /// five bytes and no delay. Cloudflare accepts the empty record; not
@@ -737,10 +775,10 @@ impl FragmentConfig {
 impl Default for FragmentConfig {
     fn default() -> Self {
         // Plain TCP segments of the first write, 40-80 bytes, 1 ms apart.
-        // Measured 2026-09-28 on an Iranian fixed-line network (FANAP) against
-        // a throttled workers.dev edge: `tlshello` record re-framing got 0 of 3
-        // through, this got 3 of 3; with no gap the pieces coalesce into one
-        // segment and fail, and pieces of 200+ bytes got 1 of 3.
+        // Measured 2026-09-28 from Tehran (FANAP) against a throttled
+        // workers.dev edge: `tlshello` record re-framing got 0 of 3 through,
+        // this got 3 of 3; with no gap the pieces coalesce into one segment
+        // and fail, and pieces of 200+ bytes got 1 of 3.
         Self {
             packets: FragmentPackets::Range { from: 1, to: 1 },
             length: RangeU32::new(40, 80),
@@ -1095,12 +1133,14 @@ impl DirectPolicy {
         let mut reply = None;
         for addr in addrs {
             match self.decide(network, addr.ip(), addr.port()) {
-                Some(rule) if !rule.allow => {
+                Some(rule) if !rule.allow => match &rule.reply {
+                    Some(bytes) => {
+                        reply.get_or_insert_with(|| bytes.clone());
+                    }
                     // A rule that blocks silently decides this address; no
                     // other rule's reply may be sent in its place.
-                    let bytes = rule.reply.as_ref()?;
-                    reply.get_or_insert_with(|| bytes.clone());
-                }
+                    None => return None,
+                },
                 _ => return None,
             }
         }
@@ -1257,6 +1297,24 @@ pub enum OutboundProtocol {
     /// runtime boundary because this protocol carries IP packets, not a byte
     /// stream.
     AmneziaWireguard(AmneziaWireguardConfig),
+    /// Pure-Rust `dnstt`-compatible DNS tunnel.
+    Dnstt(DnsttConfig),
+    /// Telegram MTProto / FakeTLS proxy (`tg://proxy` / `mtproto://`).
+    Mtproto(MtprotoConfig),
+    /// NaiveProxy HTTP/2 `CONNECT` padded stealth proxy.
+    Naive(NaiveConfig),
+    /// Opera VPN HTTPS `CONNECT` proxy.
+    Opera(OperaConfig),
+    /// MS-SSTP over TLS tunnel.
+    Sstp(SstpConfig),
+    /// OpenVPN profile / TCP or UDP transport.
+    OpenVpn(OpenVpnConfig),
+    /// Tor Snowflake pluggable-transport bridge configuration.
+    Snowflake(SnowflakeConfig),
+    /// Fluxcore multi-mode WireGuard / AmneziaWG / WG-TLS tunnel.
+    Fluxcore(FluxcoreConfig),
+    /// OpenRung uTLS-shaped relay transport.
+    OpenRung(OpenRungConfig),
 }
 
 impl OutboundProtocol {
@@ -1282,6 +1340,15 @@ impl OutboundProtocol {
             OutboundProtocol::Tuic(_) => "tuic",
             OutboundProtocol::Juicity(_) => "juicity",
             OutboundProtocol::AmneziaWireguard(_) => "amnezia-wg",
+            OutboundProtocol::Dnstt(_) => "dnstt",
+            OutboundProtocol::Mtproto(_) => "mtproto",
+            OutboundProtocol::Naive(_) => "naive",
+            OutboundProtocol::Opera(_) => "opera",
+            OutboundProtocol::Sstp(_) => "sstp",
+            OutboundProtocol::OpenVpn(_) => "openvpn",
+            OutboundProtocol::Snowflake(_) => "snowflake",
+            OutboundProtocol::Fluxcore(_) => "fluxcore",
+            OutboundProtocol::OpenRung(_) => "openrung",
         }
     }
 
@@ -1303,6 +1370,15 @@ impl OutboundProtocol {
                 | OutboundProtocol::Tuic(_)
                 | OutboundProtocol::Juicity(_)
                 | OutboundProtocol::AmneziaWireguard(_)
+                | OutboundProtocol::Dnstt(_)
+                | OutboundProtocol::Mtproto(_)
+                | OutboundProtocol::Naive(_)
+                | OutboundProtocol::Opera(_)
+                | OutboundProtocol::Sstp(_)
+                | OutboundProtocol::OpenVpn(_)
+                | OutboundProtocol::Snowflake(_)
+                | OutboundProtocol::Fluxcore(_)
+                | OutboundProtocol::OpenRung(_)
         )
     }
 }
@@ -1439,6 +1515,9 @@ pub struct ShadowsocksConfig {
     pub port: u16,
     pub method: ShadowsocksMethod,
     pub password: Box<str>,
+    /// Optional Outline prefix obfuscation (`none`, `tls_hello`, `post`, `get`,
+    /// `ssh`, or custom `hex:`/`raw:`/`pct:` spec).
+    pub outline_prefix: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1489,20 +1568,151 @@ pub struct SocksConfig {
     pub http: bool,
 }
 
-/// A local Psiphon/Aether listener.
-///
-/// Both distribute the same engine and both expose a local SOCKS5 proxy (some
-/// builds also expose HTTP on another port). This outbound does not speak
-/// Psiphon's own protocols; it finds that listener and forwards TCP through
-/// it, which is what every desktop client does when chaining through Psiphon.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Native Psiphon tunnel settings. Signed server entries stay as JSON text so
+/// fields added by newer servers survive config round-trips.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PsiphonConfig {
-    /// Where the client listens. Loopback in every normal deployment.
-    pub address: Address,
-    /// The SOCKS5 port. `None` probes the ports Psiphon, Aether and common
-    /// clients use, in order, and remembers the first that answers.
-    pub port: Option<u16>,
-    pub auth: Option<SocksCredential>,
+    pub server_entries: Box<str>,
+    pub server_entry_signature_public_key: Option<Box<str>>,
+    pub remote_server_list_urls: Vec<Box<str>>,
+    pub egress_region: Option<Box<str>>,
+    pub protocols: Vec<Box<str>>,
+    pub upstream_proxy_url: Option<Box<str>>,
+    pub tactics: bool,
+    pub tactics_url: Option<Box<str>>,
+    pub establish_timeout_seconds: u64,
+    pub establish_concurrency: u8,
+    pub tunnel_pool_size: u8,
+    pub max_channels: u32,
+    pub keepalive_interval_seconds: u64,
+    pub propagation_channel_id: Option<Box<str>>,
+    pub sponsor_id: Option<Box<str>>,
+    pub client_version: Option<Box<str>>,
+    pub client_platform: Option<Box<str>>,
+}
+impl std::fmt::Debug for PsiphonConfig {
+    /// Keep entry secrets, credentials, and token-bearing URLs out of logs.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PsiphonConfig")
+            .field("server_entries", &"<redacted>")
+            .field(
+                "server_entry_signature_public_key",
+                &self.server_entry_signature_public_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("remote_server_list_url_count", &self.remote_server_list_urls.len())
+            .field("egress_region", &self.egress_region)
+            .field("protocols", &self.protocols)
+            .field(
+                "upstream_proxy_url",
+                &self.upstream_proxy_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tactics", &self.tactics)
+            .field(
+                "tactics_url",
+                &self.tactics_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("establish_timeout_seconds", &self.establish_timeout_seconds)
+            .field("establish_concurrency", &self.establish_concurrency)
+            .field("tunnel_pool_size", &self.tunnel_pool_size)
+            .field("max_channels", &self.max_channels)
+            .field("keepalive_interval_seconds", &self.keepalive_interval_seconds)
+            .field("propagation_channel_id", &self.propagation_channel_id)
+            .field("sponsor_id", &self.sponsor_id)
+            .field("client_version", &self.client_version)
+            .field("client_platform", &self.client_platform)
+            .finish()
+    }
+}
+
+impl Default for PsiphonConfig {
+    fn default() -> Self {
+        Self {
+            server_entries: "[]".into(),
+            server_entry_signature_public_key: None,
+            remote_server_list_urls: Vec::new(),
+            egress_region: None,
+            protocols: Vec::new(),
+            upstream_proxy_url: None,
+            tactics: false,
+            tactics_url: None,
+            establish_timeout_seconds: 20,
+            establish_concurrency: 3,
+            tunnel_pool_size: 1,
+            max_channels: 128,
+            keepalive_interval_seconds: 25,
+            propagation_channel_id: None,
+            sponsor_id: None,
+            client_version: None,
+            client_platform: None,
+        }
+    }
+}
+
+impl PsiphonConfig {
+    /// Convert the UI/config model to the engine's snake-case settings object.
+    /// The engine parses the complete JSON entries, retaining unknown fields.
+    pub fn to_settings(&self) -> serde_json::Value {
+        let mut settings = serde_json::Map::new();
+        if let Ok(entries) = serde_json::from_str::<serde_json::Value>(&self.server_entries) {
+            settings.insert("server_entries".into(), entries);
+        }
+        let string = |value: &str| serde_json::Value::String(value.to_owned());
+        if let Some(key) = &self.server_entry_signature_public_key {
+            settings.insert("server_entry_signature_public_key".into(), string(key));
+        }
+        if !self.remote_server_list_urls.is_empty() {
+            settings.insert(
+                "remote_server_list_urls".into(),
+                serde_json::Value::Array(
+                    self.remote_server_list_urls.iter().map(|url| string(url)).collect(),
+                ),
+            );
+        }
+        if let Some(region) = &self.egress_region {
+            settings.insert("egress_region".into(), string(region));
+        }
+        if !self.protocols.is_empty() {
+            settings.insert(
+                "protocols".into(),
+                serde_json::Value::Array(
+                    self.protocols.iter().map(|name| string(name)).collect(),
+                ),
+            );
+        }
+        if let Some(url) = &self.upstream_proxy_url {
+            settings.insert("upstream_proxy_url".into(), string(url));
+        }
+        settings.insert("tactics".into(), self.tactics.into());
+        if let Some(url) = &self.tactics_url {
+            settings.insert("tactics_url".into(), string(url));
+        }
+        settings.insert(
+            "establish_timeout_seconds".into(),
+            self.establish_timeout_seconds.into(),
+        );
+        settings.insert(
+            "establish_concurrency".into(),
+            self.establish_concurrency.into(),
+        );
+        settings.insert("tunnel_pool_size".into(), self.tunnel_pool_size.into());
+        settings.insert("max_channels".into(), self.max_channels.into());
+        settings.insert(
+            "keepalive_interval_seconds".into(),
+            self.keepalive_interval_seconds.into(),
+        );
+        for (key, value) in [
+            ("propagation_channel_id", &self.propagation_channel_id),
+            ("sponsor_id", &self.sponsor_id),
+            ("client_version", &self.client_version),
+            ("client_platform", &self.client_platform),
+        ] {
+            if let Some(value) = value {
+                settings.insert(key.into(), string(value));
+            }
+        }
+        serde_json::Value::Object(settings)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1850,6 +2060,86 @@ pub struct JuicityConfig {
     pub port: u16,
     pub uuid: [u8; 16],
     pub password: Box<str>,
+    /// Optional SHA-256 certificate/chain pins (`pinned_certchain_sha256`).
+    pub pinned_certchain_sha256: Vec<Box<str>>,
+    /// Explicit opt-in to disable TLS certificate verification (default false).
+    pub allow_insecure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsttConfig {
+    pub domain: Box<str>,
+    pub pubkey: Box<str>,
+    pub resolver: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtprotoConfig {
+    pub address: Address,
+    pub port: u16,
+    pub secret: Box<str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaiveConfig {
+    pub address: Address,
+    pub port: u16,
+    pub username: Option<Box<str>>,
+    pub password: Option<Box<str>>,
+    pub padding: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperaConfig {
+    pub region: Box<str>,
+    pub fake_sni: Option<Box<str>>,
+    pub override_host: Option<Box<str>>,
+    pub override_port: Option<u16>,
+    pub bootstrap_dns: Option<Box<str>>,
+    pub auth: Option<SocksCredential>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstpConfig {
+    pub address: Address,
+    pub port: u16,
+    pub sni: Option<Box<str>>,
+    pub username: Option<Box<str>>,
+    pub password: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenVpnConfig {
+    pub address: Address,
+    pub port: u16,
+    pub proto: Box<str>,
+    pub profile_ovpn: Option<Box<str>>,
+    pub sni: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnowflakeConfig {
+    pub bridge_line: Box<str>,
+    pub front: Option<Box<str>>,
+    pub ice_servers: Vec<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluxcoreConfig {
+    pub mode: Box<str>,
+    pub address: Option<Address>,
+    pub port: Option<u16>,
+    pub sni: Option<Box<str>>,
+    pub wg_config: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRungConfig {
+    pub relay: Box<str>,
+    pub address: Option<Address>,
+    pub port: Option<u16>,
+    pub upstream: Option<Box<str>>,
+    pub sni: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1878,9 +2168,6 @@ pub struct AmneziaWireguardConfig {
     pub h2: AmneziaHeaderRange,
     pub h3: AmneziaHeaderRange,
     pub h4: AmneziaHeaderRange,
-    /// Optional AmneziaWG 2.0 Custom Protocol Signature (`I1`–`I5`) templates
-    /// sent ahead of handshake initiation to mimic permitted UDP protocols.
-    pub cps: [Option<Arc<str>>; 5],
     /// The three reserved bytes of every WireGuard message; Cloudflare WARP
     /// uses them as a client id (its `client_id`). Zero otherwise.
     pub reserved: [u8; 3],
@@ -2088,7 +2375,6 @@ impl Outbound {
                 | OutboundProtocol::Shadowsocks(_)
                 | OutboundProtocol::AnyTls(_)
                 | OutboundProtocol::Socks(_)
-                | OutboundProtocol::Psiphon(_)
         ) && !self.mux.enabled
             && matches!(
                 self.stream.transport,
@@ -2321,19 +2607,85 @@ impl Outbound {
         }
 
         if let OutboundProtocol::Psiphon(psiphon) = &self.protocol {
-            if psiphon.port == Some(0) {
+            let entries: serde_json::Value =
+                serde_json::from_str(&psiphon.server_entries).map_err(|error| {
+                    format!("outbound {}: invalid Psiphon server entries: {error}", self.tag)
+                })?;
+            let entry_count = match &entries {
+                serde_json::Value::Object(_) => 1,
+                serde_json::Value::Array(entries)
+                    if entries.iter().all(serde_json::Value::is_object) =>
+                {
+                    entries.len()
+                }
+                _ => {
+                    return Err(format!(
+                        "outbound {}: Psiphon server entries must be an object or an array of objects",
+                        self.tag
+                    ));
+                }
+            };
+            if entry_count == 0 && psiphon.remote_server_list_urls.is_empty() {
                 return Err(format!(
-                    "outbound {}: Psiphon port must be 1-65535",
+                    "outbound {}: Psiphon needs server entries or a signed remote server list",
                     self.tag
                 ));
             }
-            if psiphon
-                .auth
-                .as_ref()
-                .is_some_and(|auth| auth.username.is_empty() || auth.password.is_empty())
+            if !psiphon.remote_server_list_urls.is_empty()
+                && psiphon.server_entry_signature_public_key.is_none()
             {
                 return Err(format!(
-                    "outbound {}: Psiphon needs both a user name and a password",
+                    "outbound {}: remote Psiphon server lists need a signing public key",
+                    self.tag
+                ));
+            }
+            if !(1..=600).contains(&psiphon.establish_timeout_seconds)
+                || !(1..=8).contains(&psiphon.establish_concurrency)
+                || !(1..=32).contains(&psiphon.tunnel_pool_size)
+                || !(1..=4096).contains(&psiphon.max_channels)
+                || psiphon.keepalive_interval_seconds > 3600
+            {
+                return Err(format!(
+                    "outbound {}: Psiphon timeout, concurrency, pool, channel, or keepalive setting is out of range",
+                    self.tag
+                ));
+            }
+            for url in psiphon
+                .remote_server_list_urls
+                .iter()
+                .chain(psiphon.tactics_url.iter())
+            {
+                let parsed = url::Url::parse(url).map_err(|error| {
+                    format!("outbound {}: invalid Psiphon URL {url:?}: {error}", self.tag)
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(format!(
+                        "outbound {}: Psiphon remote URLs must use HTTP(S) and include a host",
+                        self.tag
+                    ));
+                }
+            }
+            if let Some(proxy) = psiphon.upstream_proxy_url.as_deref() {
+                let parsed = url::Url::parse(proxy).map_err(|error| {
+                    format!("outbound {}: invalid Psiphon upstream proxy URL: {error}", self.tag)
+                })?;
+                if !matches!(parsed.scheme(), "http" | "socks5" | "socks5h")
+                    || parsed.host_str().is_none()
+                    || parsed.port_or_known_default().is_none()
+                {
+                    return Err(format!(
+                        "outbound {}: Psiphon upstream proxy must be HTTP or SOCKS5 with a port",
+                        self.tag
+                    ));
+                }
+            }
+            if psiphon
+                .protocols
+                .iter()
+                .any(|name| name.trim().is_empty())
+            {
+                return Err(format!(
+                    "outbound {}: Psiphon protocol names must not be empty",
                     self.tag
                 ));
             }
@@ -2593,6 +2945,117 @@ impl Outbound {
             }
         }
 
+        if let OutboundProtocol::Dnstt(d) = &self.protocol {
+            let domain = d.domain.trim();
+            if domain.is_empty() || !domain.contains('.') {
+                return Err(format!(
+                    "outbound {}: DNSTT domain must be a valid FQDN",
+                    self.tag
+                ));
+            }
+            let pk = d.pubkey.trim();
+            if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "outbound {}: DNSTT pubkey must be 64 hex characters",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Mtproto(m) = &self.protocol {
+            if m.port == 0 || m.secret.trim().is_empty() {
+                return Err(format!(
+                    "outbound {}: MTProto requires a non-zero port and secret",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Naive(n) = &self.protocol {
+            if n.port == 0 {
+                return Err(format!(
+                    "outbound {}: NaiveProxy port must be non-zero",
+                    self.tag
+                ));
+            }
+            if n.username.is_some() != n.password.is_some() {
+                return Err(format!(
+                    "outbound {}: NaiveProxy username and password must both be set",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Opera(o) = &self.protocol {
+            if !matches!(
+                o.region.trim().to_ascii_uppercase().as_str(),
+                "EU" | "AS" | "AM" | ""
+            ) {
+                return Err(format!(
+                    "outbound {}: Opera region must be EU, AS, or AM",
+                    self.tag
+                ));
+            }
+            if o.override_port == Some(0) {
+                return Err(format!(
+                    "outbound {}: Opera override_port must be in 1..=65535",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Sstp(s) = &self.protocol {
+            if s.port == 0 {
+                return Err(format!("outbound {}: SSTP port must be non-zero", self.tag));
+            }
+        }
+        if let OutboundProtocol::OpenVpn(o) = &self.protocol {
+            if o.port == 0 {
+                return Err(format!(
+                    "outbound {}: OpenVPN port must be non-zero",
+                    self.tag
+                ));
+            }
+            if !matches!(
+                o.proto.trim().to_ascii_lowercase().as_str(),
+                "tcp" | "udp" | ""
+            ) {
+                return Err(format!(
+                    "outbound {}: OpenVPN proto must be tcp or udp",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Snowflake(s) = &self.protocol {
+            if s.bridge_line.trim().is_empty() {
+                return Err(format!(
+                    "outbound {}: Snowflake requires a bridge line",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::Fluxcore(f) = &self.protocol {
+            if !matches!(
+                f.mode.trim().to_ascii_lowercase().as_str(),
+                "auto" | "wg" | "awg" | "wg_tls" | "wg-tls" | ""
+            ) {
+                return Err(format!(
+                    "outbound {}: Fluxcore mode must be auto, wg, awg, or wg_tls",
+                    self.tag
+                ));
+            }
+            if f.port == Some(0) {
+                return Err(format!(
+                    "outbound {}: Fluxcore port must be non-zero",
+                    self.tag
+                ));
+            }
+        }
+        if let OutboundProtocol::OpenRung(r) = &self.protocol {
+            if r.port == Some(0) {
+                return Err(format!(
+                    "outbound {}: OpenRung port must be non-zero",
+                    self.tag
+                ));
+            }
+        }
+
         if let Security::Reality(r) = &self.stream.security {
             if !r.fingerprint.supports_reality() {
                 return Err(format!(
@@ -2642,7 +3105,6 @@ impl Outbound {
             OutboundProtocol::Shadowsocks(s) => s.port = port,
             OutboundProtocol::Vmess(v) => v.port = port,
             OutboundProtocol::AnyTls(a) => a.port = port,
-            OutboundProtocol::Psiphon(p) => p.port = Some(port),
             _ => return false,
         }
         true
@@ -2657,14 +3119,28 @@ impl Outbound {
             OutboundProtocol::Vmess(v) => Some((v.address.clone(), v.port)),
             OutboundProtocol::AnyTls(a) => Some((a.address.clone(), a.port)),
             OutboundProtocol::Socks(k) => Some((k.address.clone(), k.port)),
-            // Without an explicit port this is a local listener found at dial
-            // time; the conventional port is only a display value.
-            OutboundProtocol::Psiphon(p) => Some((p.address.clone(), p.port.unwrap_or(1080))),
             OutboundProtocol::Tide(t) => Some((t.address.clone(), t.port)),
             OutboundProtocol::Hysteria2(h) => Some((h.address.clone(), h.port)),
             OutboundProtocol::Tuic(t) => Some((t.address.clone(), t.port)),
             OutboundProtocol::Juicity(j) => Some((j.address.clone(), j.port)),
             OutboundProtocol::AmneziaWireguard(w) => Some((w.address.clone(), w.port)),
+            OutboundProtocol::Mtproto(m) => Some((m.address.clone(), m.port)),
+            OutboundProtocol::Naive(n) => Some((n.address.clone(), n.port)),
+            OutboundProtocol::Sstp(s) => Some((s.address.clone(), s.port)),
+            OutboundProtocol::OpenVpn(o) => Some((o.address.clone(), o.port)),
+            OutboundProtocol::Opera(o) => o
+                .override_host
+                .as_deref()
+                .filter(|h| !h.trim().is_empty())
+                .map(|h| (Address::parse_host(h), o.override_port.unwrap_or(443))),
+            OutboundProtocol::Fluxcore(f) => f
+                .address
+                .clone()
+                .zip(f.port),
+            OutboundProtocol::OpenRung(r) => r
+                .address
+                .clone()
+                .zip(r.port),
             _ => None,
         }
     }
@@ -2913,15 +3389,78 @@ pub struct VmessInboundUser {
     pub email: Option<Arc<str>>,
 }
 
+/// One account of a server inbound, as a host adds it to a running server
+/// ([`crate::parse_inbound_client`]) instead of reloading the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundClient {
+    Vless(VlessInboundUser),
+    Vmess(VmessInboundUser),
+    Trojan {
+        password_hash: [u8; 56],
+        email: Option<Arc<str>>,
+    },
+    Shadowsocks(ShadowsocksInboundUser),
+    /// A Hysteria2 or AnyTLS account: a password and its name.
+    Password {
+        password: Box<str>,
+        email: Option<Arc<str>>,
+    },
+    Tuic(TuicInboundUser),
+    /// A ZeroV1 (Tide) user: its id, which is its password, and its name.
+    Tide {
+        id: [u8; 16],
+        name: Arc<str>,
+    },
+    WireGuard(WireGuardPeer),
+}
+
+impl InboundClient {
+    /// The account's name, which is how it is found again to be replaced or
+    /// removed.
+    pub fn email(&self) -> Option<&Arc<str>> {
+        match self {
+            InboundClient::Vless(user) => user.email.as_ref(),
+            InboundClient::Vmess(user) => user.email.as_ref(),
+            InboundClient::Trojan { email, .. } => email.as_ref(),
+            InboundClient::Shadowsocks(user) => user.email.as_ref(),
+            InboundClient::Password { email, .. } => email.as_ref(),
+            InboundClient::Tuic(user) => user.email.as_ref(),
+            InboundClient::Tide { name, .. } => Some(name),
+            InboundClient::WireGuard(peer) => peer.email.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowsocksInboundConfig {
     pub method: ShadowsocksMethod,
+    /// The one password of a single-user inbound, or, for a Shadowsocks 2022
+    /// inbound with users, the server's own key (clients send
+    /// `serverKey:userKey`). Empty for a legacy multi-user inbound.
     pub password: Box<str>,
+    /// The accounts of a multi-user inbound (`settings.clients`).
+    pub users: Box<[ShadowsocksInboundUser]>,
+    /// Whether the inbound serves accounts (`settings.clients` was given, or
+    /// one was added at run time) rather than its one password. A multi-user
+    /// inbound with no account left admits nobody: it never falls back to the
+    /// password, which in Shadowsocks 2022 every user's key also holds.
+    pub multi_user: bool,
+    /// The single password's account name (`settings.email`).
+    pub email: Option<Arc<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowsocksInboundUser {
+    /// A legacy method's password, or a Shadowsocks 2022 user key (base64).
+    pub password: Box<str>,
+    pub email: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AnyTlsInboundConfig {
     pub passwords: Box<[Box<str>]>,
+    /// The `email` (or sing-box `name`) of each password, in the same order.
+    pub emails: Box<[Option<Arc<str>>]>,
 }
 
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -3042,6 +3581,8 @@ impl std::fmt::Debug for TideUser {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hysteria2InboundConfig {
     pub passwords: Box<[Box<str>]>,
+    /// The `email` (or sing-box `name`) of each password, in the same order.
+    pub emails: Box<[Option<Arc<str>>]>,
     /// Salamander password: every UDP datagram is obfuscated with it, and a
     /// client without it gets no answer at all.
     pub obfs_password: Option<Box<str>>,
@@ -3067,8 +3608,14 @@ pub enum Hysteria2Masquerade {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuicInboundConfig {
+    pub users: Box<[TuicInboundUser]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuicInboundUser {
     pub uuid: [u8; 16],
     pub password: Box<str>,
+    pub email: Option<Arc<str>>,
 }
 
 /// The WireGuard inbound (Xray's `wireguard` with `settings.peers`).
@@ -3633,13 +4180,6 @@ mod tests {
             Fingerprint::parse("hellochrome_120_pq"),
             Some(Fingerprint::Named(Arc::from("hellochrome_120_pq")))
         );
-        assert_eq!(
-            Fingerprint::parse("hellochrome_155"),
-            Some(Fingerprint::Named(Arc::from("hellochrome_155")))
-        );
-        assert!(Fingerprint::parse("hellochrome_155")
-            .unwrap()
-            .supports_reality());
         assert!(!Fingerprint::parse("hello360_auto")
             .unwrap()
             .supports_reality());

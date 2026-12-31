@@ -63,12 +63,22 @@ pub struct QuicShape {
     pub salamander: Option<Salamander>,
     pub hop: Option<Hop>,
     pub params: QuicParams,
+    /// Start the transport from the browser-like handshake parameters
+    /// (sing-box's `disable_chrome_parrot: false`, which is its default): the
+    /// windows, stream limits, idle timeout, MTU and DATAGRAM limit a current
+    /// Chrome sends. A QUIC Initial carries these in clear, so they read like
+    /// the client software itself. The `params` above still win where they
+    /// name a value, so a config's own windows are kept.
+    pub chrome_parrot: bool,
 }
 
 impl QuicShape {
     /// Nothing asked for.
     pub fn is_plain(&self) -> bool {
-        self.salamander.is_none() && self.hop.is_none() && self.params == QuicParams::default()
+        self.salamander.is_none()
+            && self.hop.is_none()
+            && !self.chrome_parrot
+            && self.params == QuicParams::default()
     }
 
     /// Text that differs whenever the shape does, for a pool key. The
@@ -84,10 +94,11 @@ impl QuicShape {
             probe.hash(&mut hasher);
         }
         format!(
-            "shape:{:016x}:{:?}:{:?}",
+            "shape:{:016x}:{:?}:{:?}:{:?}",
             hasher.finish(),
             self.hop,
-            self.params
+            self.params,
+            self.chrome_parrot
         )
     }
 
@@ -117,20 +128,28 @@ impl QuicShape {
         }
     }
 
-    /// The QUIC transport configuration: the carrier's `idle` timeout and
+    /// The transport configuration: the carrier's `idle` timeout and
     /// `keep_alive` unless the shape names its own, with the limits and the
     /// congestion controller applied. The handle, when there is one, sets the
     /// Brutal rate once the peer has agreed to it.
+    ///
     pub fn transport(
         &self,
         idle: Duration,
         keep_alive: Option<Duration>,
     ) -> (TransportConfig, Option<CongestionHandle>) {
         let params = &self.params;
-        let mut config = crate::relay::quic_transport(
-            params.max_idle.unwrap_or(idle),
-            params.keep_alive.or(keep_alive),
-        );
+        let mut config = if self.chrome_parrot {
+            crate::relay::quic_transport_chrome(
+                params.max_idle.unwrap_or(idle),
+                params.keep_alive.or(keep_alive),
+            )
+        } else {
+            crate::relay::quic_transport(
+                params.max_idle.unwrap_or(idle),
+                params.keep_alive.or(keep_alive),
+            )
+        };
         let window = |value: u32| VarInt::from_u32(value);
         if let Some(value) = params.max_stream_window.or(params.init_stream_window) {
             config.stream_receive_window(window(value));
@@ -141,6 +160,14 @@ impl QuicShape {
         {
             config.receive_window(window(value));
             config.send_window(u64::from(value));
+        } else if matches!(
+            params.congestion,
+            Congestion::Brutal | Congestion::ForceBrutal
+        ) {
+            // BRUTAL raises the receive window from its own gains, so a config
+            // that names no window of its own starts from the bounded one (see
+            // `relay::add_lossy_window_fallback`).
+            crate::relay::add_lossy_window_fallback(&mut config);
         }
         if params.disable_mtu_discovery {
             config.mtu_discovery_config(None);
@@ -201,6 +228,22 @@ mod tests {
             },
             ..QuicShape::default()
         }
+    }
+
+    /// The Chrome-like start is a different shape from the carrier default:
+    /// the pool key tells them apart (so one pool never mixes the two), and
+    /// its settings do reach the transport without panicking on any field.
+    #[test]
+    fn the_chrome_parrot_is_a_different_shape_from_the_carrier_default() {
+        let parrot = QuicShape {
+            chrome_parrot: true,
+            ..QuicShape::default()
+        };
+        assert!(!parrot.is_plain(), "a parrot shape asks for something");
+        assert_ne!(parrot.key_text(), QuicShape::default().key_text());
+        // Building it must apply every browser number without rejecting one.
+        let _ = parrot.transport(Duration::from_secs(60), None);
+        assert!(QuicShape::default().is_plain());
     }
 
     #[test]

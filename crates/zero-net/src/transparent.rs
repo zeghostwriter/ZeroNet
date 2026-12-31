@@ -61,7 +61,10 @@ mod other {
         }
     }
 
-    pub fn reply_socket(_from: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+    pub fn reply_socket(
+        _from: SocketAddr,
+        _mark: Option<u32>,
+    ) -> io::Result<tokio::net::UdpSocket> {
         unsupported()
     }
 }
@@ -261,10 +264,26 @@ mod imp {
         }
     }
 
+    /// Give the reply socket the listener's routing mark. Setting a mark is
+    /// privileged; a failure is returned so the caller cannot send a reply
+    /// that misses the policy route the listener's traffic uses.
+    fn set_reply_mark(socket: &Socket, mark: Option<u32>) -> io::Result<()> {
+        if let Some(mark) = mark {
+            socket.set_mark(mark)?;
+        }
+        Ok(())
+    }
+
     /// A UDP socket bound to `from`, an address that is not this host's, so a
     /// reply to a transparently proxied client appears to come from the host
     /// the client was talking to.
-    pub fn reply_socket(from: SocketAddr) -> io::Result<UdpSocket> {
+    ///
+    /// `mark` is the listener's routing mark (the inbound's `sockopt.mark`):
+    /// the reply must carry the same mark the inbound's own socket does, or a
+    /// policy-routed gateway sends it out the wrong interface and the client
+    /// never sees the answer. A mark the kernel refuses fails the call rather
+    /// than leaving an unmarked socket that would be routed wrong.
+    pub fn reply_socket(from: SocketAddr, mark: Option<u32>) -> io::Result<UdpSocket> {
         let v6 = from.is_ipv6();
         let socket = Socket::new(
             if v6 { Domain::IPV6 } else { Domain::IPV4 },
@@ -272,6 +291,7 @@ mod imp {
             Some(Protocol::UDP),
         )?;
         set_transparent(&socket, v6)?;
+        set_reply_mark(&socket, mark)?;
         socket.set_reuse_address(true)?;
         let _ = socket.set_reuse_port(true);
         socket.set_nonblocking(true)?;
@@ -296,6 +316,43 @@ mod imp {
                 Ok(found) => assert_eq!(found, address),
             }
             drop(client.await);
+        }
+
+        #[test]
+        fn a_reply_socket_carries_the_listeners_mark_or_fails() {
+            fn read_mark(socket: &impl AsRawFd) -> u32 {
+                let mut mark: libc::c_int = 0;
+                let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: the socket is alive, SO_MARK holds an int, and the
+                // out-params are valid for the call.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_MARK,
+                        std::ptr::addr_of_mut!(mark).cast(),
+                        &mut size,
+                    )
+                };
+                assert_eq!(rc, 0, "getsockopt(SO_MARK) failed");
+                mark as u32
+            }
+
+            let plain = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            assert!(set_reply_mark(&plain, None).is_ok());
+            match set_reply_mark(&plain, Some(0x1234)) {
+                Ok(()) => assert_eq!(read_mark(&plain), 0x1234),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+            }
+
+            // The same rule on the public constructor: a reply socket either
+            // carries the listener's mark or is refused, never sent unmarked.
+            let from: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            if let Ok(socket) = reply_socket(from, None) {
+                let marked = reply_socket(from, Some(0x1234)).expect("the mark must apply");
+                assert_eq!(read_mark(&socket), 0);
+                assert_eq!(read_mark(&marked), 0x1234);
+            }
         }
 
         #[test]

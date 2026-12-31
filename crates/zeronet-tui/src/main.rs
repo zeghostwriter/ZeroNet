@@ -400,6 +400,8 @@ struct App<'a> {
     /// Revision of the last daemon transition already reported to the user.
     reported_revision: u64,
     active_tab: ActiveTab,
+    /// The 30-engine catalog and Auto smart options view.
+    engines: zeronet_tui::engines_ui::EnginesUiState,
     /// The "My server" page: the servers set up from here and what is open.
     servers: zeronet_tui::servers::ServersState,
     configs: Vec<ConfigRecord>,
@@ -772,6 +774,7 @@ impl<'a> App<'a> {
             stats,
             reported_revision: 0,
             active_tab: ActiveTab::Dashboard,
+            engines: zeronet_tui::engines_ui::EnginesUiState::default(),
             servers: Self::load_servers(db),
             configs,
             subscriptions: db.get_subscriptions()?,
@@ -1722,6 +1725,7 @@ impl<'a> App<'a> {
             palette: self.palette.as_ref(),
             now: Instant::now(),
             active_tab: self.active_tab,
+            engines: &mut self.engines,
             servers: &self.servers,
             configs: &self.configs,
             subscriptions: &self.subscriptions,
@@ -2990,6 +2994,7 @@ impl<'a> App<'a> {
             Command::GoServers => self.active_tab = ActiveTab::Servers,
             Command::GoLedger => self.active_tab = ActiveTab::Ledger,
             Command::GoDiagnostics => self.active_tab = ActiveTab::Diagnostics,
+            Command::GoEngines => self.active_tab = ActiveTab::Engines,
             Command::OpenPalette => {
                 self.palette = Some(zeronet_tui::palette::Palette::new());
                 self.dirty = true;
@@ -3228,6 +3233,10 @@ impl<'a> App<'a> {
     }
 
     fn move_selection(&mut self, delta: i32) {
+        if self.active_tab == ActiveTab::Engines {
+            self.engines.move_selection(delta as isize);
+            return;
+        }
         let len = self.visible_configs().len();
         if len == 0 {
             return;
@@ -4880,6 +4889,7 @@ impl App<'_> {
             ComponentId::NavSettings => self.active_tab = ActiveTab::Settings,
             ComponentId::NavLedger => self.active_tab = ActiveTab::Ledger,
             ComponentId::NavDiagnostics => self.active_tab = ActiveTab::Diagnostics,
+            ComponentId::NavEngines => self.active_tab = ActiveTab::Engines,
             ComponentId::NavActivity | ComponentId::FooterUsage => {
                 self.active_tab = ActiveTab::Activity;
             }
@@ -6079,13 +6089,14 @@ fn next_tab(tab: ActiveTab) -> ActiveTab {
         ActiveTab::Activity => ActiveTab::Settings,
         ActiveTab::Settings => ActiveTab::Ledger,
         ActiveTab::Ledger => ActiveTab::Diagnostics,
-        ActiveTab::Diagnostics => ActiveTab::Dashboard,
+        ActiveTab::Diagnostics => ActiveTab::Engines,
+        ActiveTab::Engines => ActiveTab::Dashboard,
     }
 }
 
 fn prev_tab(tab: ActiveTab) -> ActiveTab {
     match tab {
-        ActiveTab::Dashboard => ActiveTab::Diagnostics,
+        ActiveTab::Dashboard => ActiveTab::Engines,
         ActiveTab::Subscriptions => ActiveTab::Dashboard,
         ActiveTab::IpScanner => ActiveTab::Subscriptions,
         ActiveTab::Servers => ActiveTab::IpScanner,
@@ -6093,6 +6104,7 @@ fn prev_tab(tab: ActiveTab) -> ActiveTab {
         ActiveTab::Settings => ActiveTab::Activity,
         ActiveTab::Ledger => ActiveTab::Settings,
         ActiveTab::Diagnostics => ActiveTab::Ledger,
+        ActiveTab::Engines => ActiveTab::Diagnostics,
     }
 }
 
@@ -6517,7 +6529,7 @@ mod tests {
         // Every page is visited exactly once per lap, in sidebar order.
         let mut tab = ActiveTab::Dashboard;
         let mut seen = vec![tab];
-        for _ in 0..7 {
+        for _ in 0..8 {
             tab = next_tab(tab);
             seen.push(tab);
         }
@@ -6532,6 +6544,7 @@ mod tests {
                 ActiveTab::Settings,
                 ActiveTab::Ledger,
                 ActiveTab::Diagnostics,
+                ActiveTab::Engines,
             ]
         );
         assert_eq!(next_tab(tab), ActiveTab::Dashboard);

@@ -317,6 +317,8 @@ mod tests {
 
         let query = build_txt_query(0x4242, &payload, "t.zeronet.example").unwrap();
         assert_eq!(&query[0..2], &[0x42, 0x42]);
+        assert_eq!(&query[query.len() - 10..query.len() - 8], &41u16.to_be_bytes());
+        assert_eq!(&query[query.len() - 8..query.len() - 6], &1232u16.to_be_bytes());
 
         let large_reply: Vec<u8> = (0..340u16).map(|i| (i % 251) as u8).collect();
         let resp = build_txt_response(0x4242, &qname, &large_reply);
@@ -333,5 +335,79 @@ mod tests {
         assert_eq!(cfg.domain, "t.tunnel.example");
         assert_eq!(cfg.pubkey, [0xab; 32]);
         assert_eq!(cfg.resolver, "dot://1.1.1.1:853");
+
+        let upper = format!("DNSTT://{pub_hex}@T.Tunnel.Example.?doh=https://dns.example/dns-query");
+        let cfg2 = DnsttConfig::parse_link(&upper).unwrap();
+        assert_eq!(cfg2.domain, "t.tunnel.example");
+        assert_eq!(cfg2.resolver, "https://dns.example/dns-query");
+
+        let bare = format!("dnstt://{pub_hex}@t.tunnel.example?udp=8.8.8.8:53");
+        assert_eq!(DnsttConfig::parse_link(&bare).unwrap().resolver, "udp://8.8.8.8:53");
+    }
+
+    #[test]
+    fn rejects_invalid_dnstt_links() {
+        let pub_hex = "ab".repeat(32);
+        assert!(DnsttConfig::parse_link("https://example.com").is_err());
+        assert!(DnsttConfig::parse_link("dnstt://no-at-sign.example").is_err());
+        assert!(DnsttConfig::parse_link("dnstt://zzzz@t.example").is_err());
+        assert!(DnsttConfig::parse_link("dnstt://abcd@t.example").is_err());
+        assert!(DnsttConfig::parse_link(&format!("dnstt://{pub_hex}@localhost")).is_err());
+    }
+
+    #[test]
+    fn qname_and_txt_edge_cases() {
+        let empty = encode_qname(&[], "t.example.org").unwrap();
+        assert_eq!(decode_qname(&empty, "t.example.org").unwrap(), Vec::<u8>::new());
+        assert!(decode_qname(&empty, "other.example.org").is_err());
+        assert!(decode_qname(&[1, b't', 0], "t.example.org").is_err());
+        assert!(decode_qname(&[5, b'a', b'b'], "t.example.org").is_err());
+
+        assert!(encode_qname(&[], "t..example.org").is_err());
+        assert!(encode_qname(&[0u8; 200], "t.example.org").is_err());
+
+        let empty_resp = build_txt_response(1, &empty, &[]);
+        assert_eq!(extract_txt_answers(&empty_resp).unwrap(), vec![Vec::<u8>::new()]);
+        assert!(extract_txt_answers(&[0u8; 8]).is_err());
+
+        // Truncated TXT character string.
+        let mut bad_resp = build_txt_response(1, &empty, b"hi");
+        let last = bad_resp.len() - 1;
+        bad_resp[last - 2] = 10;
+        assert!(extract_txt_answers(&bad_resp).is_err());
+
+        // Case-insensitive domain match.
+        let payload = b"hello-dns";
+        let q = encode_qname(payload, "T.EXAMPLE.ORG").unwrap();
+        assert_eq!(decode_qname(&q, "t.example.org").unwrap(), payload);
+    }
+
+    #[test]
+    fn base32_handles_uppercase_padding_and_invalid_chars() {
+        assert_eq!(base32_encode(b""), "");
+        assert_eq!(base32_encode(b"f"), "my");
+        assert_eq!(base32_encode(b"foobar"), "mzxw6ytboi");
+        assert_eq!(base32_decode("MZXW6YTBOI======").unwrap(), b"foobar");
+        assert!(base32_decode("abc1!").is_err());
+    }
+
+    #[test]
+    fn skips_non_txt_answer_records() {
+        let qname = encode_qname(b"ok", "t.example.org").unwrap();
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&[0x81, 0x80]);
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        pkt.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2 (A + TXT)
+        pkt.extend_from_slice(&0u32.to_be_bytes());
+        pkt.extend_from_slice(&qname);
+        pkt.extend_from_slice(&16u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        // Record 1: A record
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        // Record 2: TXT record "abc"
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x10, 0x00, 0x01, 0, 0, 0, 0, 0, 4, 3, b'a', b'b', b'c']);
+        let answers = extract_txt_answers(&pkt).unwrap();
+        assert_eq!(answers, vec![b"abc".to_vec()]);
     }
 }

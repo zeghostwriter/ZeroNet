@@ -246,8 +246,72 @@ pub(crate) fn quic_transport(
     config.stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into());
     config.receive_window(QUIC_CONNECTION_RECEIVE_WINDOW.into());
     config.send_window(u64::from(QUIC_CONNECTION_RECEIVE_WINDOW));
+    add_lossy_window_fallback(&mut config);
     config
 }
+
+/// The QUIC handshake a current Chrome sends, as far as the transport
+/// parameters go (sing-box 1.14's Chrome paralogue, from the values its
+/// Hysteria2 client uses by default): a QUIC Initial carries this set in
+/// clear, so a DPI that fingerprints QUIC by its parameters sees the browser's
+/// numbers instead of a proxy's. The carrier's own `idle`/`keep_alive` still
+/// apply, because a proxied SSH session or long poll needs the keep-alive.
+///
+/// The values are Chrome's, not tuned for throughput: a config that wants more
+/// names the windows itself, and [`QuicShape::transport`] applies those after.
+pub(crate) fn quic_transport_chrome(
+    idle_timeout: Duration,
+    keep_alive: Option<Duration>,
+) -> h3_quinn::quinn::TransportConfig {
+    let mut config = h3_quinn::quinn::TransportConfig::default();
+    config.max_idle_timeout(idle_timeout.min(CHROME_IDLE).try_into().ok());
+    config.keep_alive_interval(keep_alive);
+    config.stream_receive_window(CHROME_STREAM_WINDOW.into());
+    config.receive_window(CHROME_CONNECTION_WINDOW.into());
+    config.send_window(u64::from(CHROME_CONNECTION_WINDOW));
+    config.max_concurrent_bidi_streams(CHROME_STREAMS_BIDI.into());
+    config.max_concurrent_uni_streams(CHROME_STREAMS_UNI.into());
+    config.initial_mtu(CHROME_INITIAL_MTU);
+    config
+}
+
+/// Chrome's own QUIC idle timeout (30 s).
+const CHROME_IDLE: Duration = Duration::from_secs(30);
+/// `initial_max_stream_data`: 6 MiB.
+const CHROME_STREAM_WINDOW: u32 = 6 * 1024 * 1024;
+/// `initial_max_data`: 15 MiB.
+const CHROME_CONNECTION_WINDOW: u32 = 15 * 1024 * 1024;
+/// `initial_max_streams_bidi` and `initial_max_streams_uni`.
+const CHROME_STREAMS_BIDI: u32 = 100;
+const CHROME_STREAMS_UNI: u32 = 103;
+/// `initial_mtu`.
+const CHROME_INITIAL_MTU: u16 = 1472;
+
+/// Shrink the windows a carrier set (8 MiB stream, 20 MiB connection) back to
+/// [`INITIAL_STREAM_WINDOW`] / [`INITIAL_CONNECTION_WINDOW`].
+///
+/// The carriers set the big windows because a single stream on a long, lossy
+/// path is otherwise capped below the link. BRUTAL does not accept a bound
+/// from the application, though: it dials the receive window up from its own
+/// gain estimate, and once it has, the oversized window stays for the rest of
+/// the connection. On a path whose real bandwidth-delay product is far under
+/// the window (a throttled or heavily lossy link), a peer that sends ahead of
+/// that product fills buffers the client never drains fast enough, so wait
+/// time and retransmits grow while throughput does not. Applying the small
+/// windows *after* the carrier's settings, on the fallback paths only, keeps
+/// Hysteria's tuned defaults and lets a loss-compensation carrier be bounded
+/// by the path it measures.
+pub(crate) fn add_lossy_window_fallback(config: &mut h3_quinn::quinn::TransportConfig) {
+    config.stream_receive_window(INITIAL_STREAM_WINDOW.into());
+    config.receive_window(INITIAL_CONNECTION_WINDOW.into());
+}
+
+/// Starting stream window for the bounded (fallback) case: quinn's own
+/// default, which a 100 Mbit/s link at 100 ms fills but a throttled mobile
+/// link never does.
+const INITIAL_STREAM_WINDOW: u32 = 1_310_720;
+/// Starting connection window for the bounded case: four streams' worth.
+const INITIAL_CONNECTION_WINDOW: u32 = INITIAL_STREAM_WINDOW * 4;
 
 #[cfg(test)]
 mod tests {

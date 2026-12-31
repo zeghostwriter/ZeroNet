@@ -334,10 +334,18 @@ fn new_socket(addr: SocketAddr, opts: &SocketOptions) -> io::Result<tokio::net::
     {
         let s = socket2::SockRef::from(&socket);
         if let Some(mark) = opts.mark {
-            let _ = s.set_mark(mark);
+            // A routing mark the kernel refuses is a real failure, not a
+            // cosmetic one: the connection would leave without the mark the
+            // config asked for and silently miss its policy route. Surface it
+            // so the dial fails instead of leaking an unmarked socket.
+            s.set_mark(mark)?;
         }
         if let Some(iface) = &opts.bind_interface {
-            let _ = s.bind_device(Some(iface.as_bytes()));
+            // Same reason as the mark: a socket not bound to the requested
+            // interface leaves by the system default route. Where that route
+            // is the tunnel's own, the dial feeds back into the proxy and the
+            // user sees a hang, not an error.
+            s.bind_device(Some(iface.as_bytes()))?;
         }
     }
 
@@ -831,6 +839,44 @@ mod tests {
             assert_eq!(current_congestion(&socket), "cubic");
         } else {
             assert!(!current_congestion(&socket).is_empty());
+        }
+    }
+
+    /// Setting SO_MARK needs a capability on Linux. Where the process has it,
+    /// the mark must reach the socket; where it does not, `new_socket` must
+    /// surface the error instead of handing back a socket that would miss its
+    /// policy route. Both outcomes exercise the propagation change.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_routing_mark_is_applied_or_the_dial_fails() {
+        use std::os::fd::AsRawFd;
+        let opts = SocketOptions {
+            mark: Some(0x1234),
+            ..Default::default()
+        };
+        match new_socket(sa("127.0.0.1:443"), &opts) {
+            Ok(socket) => {
+                let mut mark: libc::c_int = 0;
+                let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: the socket is alive, SO_MARK is an int-valued option,
+                // and `mark`/`size` are valid out-params for it.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_MARK,
+                        std::ptr::addr_of_mut!(mark).cast(),
+                        &mut size,
+                    )
+                };
+                assert_eq!(rc, 0, "getsockopt(SO_MARK) failed");
+                assert_eq!(mark as u32, 0x1234);
+            }
+            Err(error) => assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "only a refused setsockopt may fail the socket: {error}"
+            ),
         }
     }
 

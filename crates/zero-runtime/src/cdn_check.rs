@@ -2,8 +2,7 @@
 //!
 //! Iran throttles TLS to Cloudflare's usual edge addresses when the
 //! ClientHello names a Worker: the handshake completes, then no data flows.
-//! Measured from an Iranian fixed-line network (FANAP) on 2026-09-28 against
-//! a `workers.dev` edge:
+//! Measured from Tehran (FANAP) on 2026-09-28 against a `workers.dev` edge:
 //!
 //! | ClientHello              | result          |
 //! |--------------------------|-----------------|

@@ -20,6 +20,7 @@ tor = ["zero-runtime/tor"]
 [dependencies]
 zero-core = { workspace = true }
 zero-config = { workspace = true }
+zero-engines = { workspace = true }
 zero-runtime = { workspace = true }
 zero-tun = { workspace = true }
 zero-scanner = { workspace = true }

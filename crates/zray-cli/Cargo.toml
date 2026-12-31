@@ -19,6 +19,8 @@ zero-config = { workspace = true }
 zero-net = { workspace = true }
 zero-router = { workspace = true }
 zero-runtime = { workspace = true, features = ["panel"] }
+zero-engines = { path = "../zero-engines", version = "0.1.0" }
+zero-dns = { workspace = true }
 zero-protocol = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

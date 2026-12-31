@@ -47,6 +47,7 @@ pub enum ActiveTab {
     Activity,
     Ledger,
     Diagnostics,
+    Engines,
 }
 
 pub const SIDEBAR_WIDTH: u16 = 26;
@@ -87,6 +88,8 @@ pub struct UiRenderer<'a> {
     /// have one clock and snapshots can pin it.
     pub now: std::time::Instant,
     pub active_tab: ActiveTab,
+    /// The 30-engine catalog and Auto smart options view.
+    pub engines: &'a mut crate::engines_ui::EnginesUiState,
     /// The "My server" page: servers the person set up, and the screen open.
     pub servers: &'a crate::servers::ServersState,
     pub configs: &'a [ConfigRecord],
@@ -734,6 +737,14 @@ impl<'a> UiRenderer<'a> {
             ActiveTab::Activity => self.render_activity(frame, body_chunks[1]),
             ActiveTab::Ledger => self.render_ledger(frame, body_chunks[1]),
             ActiveTab::Diagnostics => self.render_diagnostics(frame, body_chunks[1]),
+            ActiveTab::Engines => {
+                crate::engines_ui::render_engines_panel(
+                    frame,
+                    body_chunks[1],
+                    self.theme,
+                    self.engines,
+                );
+            }
         }
     }
 
@@ -784,6 +795,12 @@ impl<'a> UiRenderer<'a> {
                 ComponentId::NavDiagnostics,
                 "08",
                 "Diagnostics",
+            ),
+            (
+                ActiveTab::Engines,
+                ComponentId::NavEngines,
+                "09",
+                "Engines",
             ),
         ];
 

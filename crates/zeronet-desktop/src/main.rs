@@ -33,6 +33,7 @@ fn parse_launch() -> Launch {
             "--tab" => {
                 if let Some(tab) = args.next() {
                     launch.tab = match tab.to_ascii_lowercase().as_str() {
+                        "engines" | "engine" => Tab::Engines,
                         "profiles" | "servers" => Tab::Profiles,
                         "activity" | "diagnostics" | "log" => Tab::Activity,
                         "settings" => Tab::Settings,

@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod chart;
+pub mod engines_view;
 pub mod flags;
 pub mod format;
 pub mod globe;

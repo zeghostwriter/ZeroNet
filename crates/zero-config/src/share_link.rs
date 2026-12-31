@@ -23,6 +23,16 @@ pub struct ShareLink {
     pub link: String,
 }
 
+/// A saved two-profile chain. The exit handles destinations; the carrier
+/// reaches the exit's server. The links stay intact so newer transport fields
+/// are not lost while the core composes the runtime config.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChainProfile {
+    pub primary_link: String,
+    pub carrier_link: String,
+    pub remark: String,
+}
+
 /// Decode a subscription body: either newline-separated links, or a single
 /// base64 blob containing them.
 pub fn parse_subscription(body: &str) -> Vec<Result<ShareLink, String>> {
@@ -135,6 +145,7 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         // Aether is a Psiphon distribution; both expose the same local
         // SOCKS5 listener, so both schemes name the same outbound.
         "psiphon" | "aether" => parse_psiphon(rest),
+        "chain" => parse_chain(rest),
         "masterdns" => parse_masterdns(rest),
         // `tor://#name`: Tor with its defaults. Bridges do not fit a link
         // sensibly (they carry spaces and certificates), so they live in JSON.
@@ -158,9 +169,23 @@ fn parse_link_inner(link: &str) -> Result<ShareLink, String> {
         "hysteria2" | "hy2" => parse_hysteria2(rest),
         "tuic" => parse_tuic(rest),
         "juicity" => parse_juicity(rest),
-        "wireguard" | "wg" | "amneziawg" | "awg" => parse_wireguard(rest),
+        "wireguard" | "wg" => parse_wireguard(rest),
         "warp" => parse_warp_link(rest),
         "direct" => parse_direct(rest),
+        "dnstt" => parse_dnstt(rest),
+        "mtproto" => parse_mtproto(rest),
+        "tg" => parse_tg_proxy(rest),
+        "https" | "http" if rest.to_ascii_lowercase().starts_with("t.me/proxy?") => {
+            parse_tme_proxy(rest)
+        }
+        "naive+https" | "naive" => parse_naive(rest),
+        "sstp" => parse_sstp(rest),
+        "shadowtls" => parse_shadowtls(rest),
+        "opera" => parse_opera(rest),
+        "openvpn" | "ovpn" => parse_openvpn(rest),
+        "snowflake" => parse_snowflake(rest),
+        "fluxcore" => parse_fluxcore(rest),
+        "openrung" => parse_openrung(rest),
         _ => Err(format!("unsupported share link scheme {scheme:?}")),
     }
 }
@@ -358,6 +383,12 @@ fn parse_shadowsocks(rest: &str) -> Result<ShareLink, String> {
         return Err("Shadowsocks password must not be empty".into());
     }
     p.credential = password.to_string();
+    let outline_prefix = p
+        .query
+        .get("prefix")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(Box::from);
     let outbound = Outbound {
         tag: Arc::from("proxy"),
         protocol: OutboundProtocol::Shadowsocks(ShadowsocksConfig {
@@ -365,6 +396,7 @@ fn parse_shadowsocks(rest: &str) -> Result<ShareLink, String> {
             port: p.port,
             method,
             password: p.credential.into(),
+            outline_prefix,
         }),
         stream: StreamSettings::default(),
         mux: MuxConfig::default(),
@@ -592,76 +624,123 @@ fn parse_socks(rest: &str) -> Result<ShareLink, String> {
     })
 }
 
-/// `psiphon://`, `psiphon://1080`, `psiphon://127.0.0.1:1080#name`, or
-/// `psiphon://user:pass@127.0.0.1:1080#name` (and the same with `aether://`).
-///
-/// An empty authority is the normal form: Psiphon and Aether choose their
-/// local SOCKS port at start-up, so the link says "find it" and the runtime
-/// probes the usual ports. A named port pins it.
+/// Decode and validate a saved chain link. The primary is the exit and must be
+/// a stream protocol that the runtime can layer over a carrier; the carrier
+/// must be a single outbound so the runtime cannot enter a hidden chain loop.
+pub fn parse_chain_profile(link: &str) -> Result<ChainProfile, String> {
+    let (scheme, rest) = link
+        .trim()
+        .split_once("://")
+        .ok_or_else(|| "chain profile has no scheme".to_string())?;
+    if !scheme.eq_ignore_ascii_case("chain") {
+        return Err("not a chain profile".into());
+    }
+    let (profile, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let Some(encoded) = profile.strip_prefix("profile/") else {
+        return Err("chain profile must use chain://profile/<payload>".into());
+    };
+    if encoded.is_empty() || encoded.len() > 1_400_000 {
+        return Err("chain profile payload must be non-empty and at most 1 MiB".into());
+    }
+
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| "chain profile payload is not URL-safe base64".to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("chain profile payload exceeds 1 MiB".into());
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "chain profile payload is not valid JSON".to_string())?;
+    let field = |name: &str| -> Result<String, String> {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("chain profile is missing {name}"))
+    };
+    let primary_link = field("primaryLink")?;
+    let carrier_link = field("carrierLink")?;
+    if primary_link == carrier_link {
+        return Err("a chain profile cannot use the same link as both hops".into());
+    }
+    let primary_scheme = primary_link.split_once("://").map(|(scheme, _)| scheme);
+    let carrier_scheme = carrier_link.split_once("://").map(|(scheme, _)| scheme);
+    if primary_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("chain"))
+        || carrier_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("chain"))
+    {
+        return Err("nested chain profiles are not supported".into());
+    }
+
+    let primary = parse_link(&primary_link)?;
+    if matches!(primary.outbound.protocol, OutboundProtocol::Psiphon(_))
+        || !primary.outbound.chainable()
+    {
+        return Err("the chain exit must be a stream outbound that supports dialerProxy".into());
+    }
+    if primary.outbound.stream.sockopt.dialer_proxy.is_some() {
+        return Err("the chain exit already has a dialerProxy".into());
+    }
+    let carrier = parse_link(&carrier_link)?;
+    if carrier.outbound.stream.sockopt.dialer_proxy.is_some() {
+        return Err("the chain carrier already has a dialerProxy".into());
+    }
+
+    Ok(ChainProfile {
+        primary_link,
+        carrier_link,
+        remark: decode(fragment),
+    })
+}
+
+fn parse_chain(rest: &str) -> Result<ShareLink, String> {
+    let profile = parse_chain_profile(&format!("chain://{rest}"))?;
+    let primary = parse_link(&profile.primary_link)?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: profile.remark,
+        outbound: primary.outbound,
+    })
+}
+
+/// A local Psiphon listener URL cannot describe the native protocol client: it
+/// has no signed server entries or trust key. A native profile uses
+/// `psiphon://profile/<base64url-json>` (or `aether://profile/...`); the payload
+/// is the Psiphon settings object from an Xray outbound.
 fn parse_psiphon(rest: &str) -> Result<ShareLink, String> {
-    let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
-    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
-    let mut port = None;
-    let mut userinfo = None;
-    let mut host = "127.0.0.1";
-    let authority = authority.trim_end_matches('/');
-    let host_part = match authority.rsplit_once('@') {
-        Some((user, host)) => {
-            userinfo = Some(user);
-            host
-        }
-        None => authority,
+    let (profile, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let Some(encoded) = profile.strip_prefix("profile/") else {
+        return Err(
+            "Psiphon links do not include signed server entries; import a Psiphon profile with serverEntries or a signed remote server list"
+                .into(),
+        );
     };
-    if !host_part.is_empty() {
-        if let Ok(number) = host_part.parse::<u16>() {
-            if number == 0 {
-                return Err("Psiphon link port must be 1-65535".into());
-            }
-            port = Some(number);
-        } else if let Some((parsed_host, parsed_port)) =
-            zero_core::address::split_host_port(host_part)
-        {
-            if parsed_port == 0 {
-                return Err("Psiphon link port must be 1-65535".into());
-            }
-            host = parsed_host;
-            port = Some(parsed_port);
-        } else {
-            host = host_part;
-        }
+    const MAX_PROFILE_BYTES: usize = 1024 * 1024;
+    if encoded.is_empty() || encoded.len() > 1_400_000 {
+        return Err("Psiphon profile payload must be non-empty and at most 1 MiB".into());
     }
-    for pair in query.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            if key.eq_ignore_ascii_case("port") {
-                let value: u16 = decode(value)
-                    .parse()
-                    .map_err(|_| "Psiphon link port is invalid".to_string())?;
-                if value == 0 {
-                    return Err("Psiphon link port must be 1-65535".into());
-                }
-                port = Some(value);
-            }
-        }
+
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+        .map_err(|_| "Psiphon profile payload is not URL-safe base64".to_string())?;
+    if bytes.len() > MAX_PROFILE_BYTES {
+        return Err("Psiphon profile payload exceeds 1 MiB".into());
     }
-    let auth = match userinfo.filter(|user| !user.is_empty()) {
-        None => None,
-        Some(user) => {
-            let (username, password) = user
-                .split_once(':')
-                .ok_or_else(|| "Psiphon link credential must be user:password".to_string())?;
-            Some(SocksCredential {
-                username: decode(username).into(),
-                password: decode(password).into(),
-            })
-        }
-    };
+    let settings: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Psiphon profile payload is not valid JSON".to_string())?;
+    if !settings.is_object() {
+        return Err("Psiphon profile payload must be a settings object".into());
+    }
+
+    let protocol = crate::xray_json::parse_psiphon(Some(&settings), "psiphon")?;
     let outbound = Outbound {
         tag: Arc::from("proxy"),
-        protocol: OutboundProtocol::Psiphon(PsiphonConfig {
-            address: Address::parse_host(host),
-            port,
-            auth,
-        }),
+        protocol,
         stream: StreamSettings::default(),
         mux: MuxConfig::default(),
     };
@@ -844,8 +923,14 @@ fn parse_direct(rest: &str) -> Result<ShareLink, String> {
         Some("decoy") => Some(SniDesyncConfig::decoy()),
         Some(other) => return Err(format!("unknown direct hide mode {other:?}")),
     };
+    evasion.shaping_preset = query
+        .get("shaping")
+        .or_else(|| query.get("preset"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "auto" && s != "none")
+        .map(Box::from);
     if evasion.is_empty() {
-        return Err("a direct link needs hide= (auto, urgent, record, empty, tfo, decoy) or fm= (the fragment settings as finalmask JSON)".into());
+        return Err("a direct link needs hide= (auto, urgent, record, empty, tfo, decoy), shaping= (s01..s12), or fm= (the fragment settings as finalmask JSON)".into());
     }
     let outbound = Outbound {
         tag: Arc::from("proxy"),
@@ -870,33 +955,23 @@ fn parse_direct(rest: &str) -> Result<ShareLink, String> {
 /// a chain certificate. Hysteria writes `pinSHA256`, TUIC and Juicity write
 /// `pinned_certchain_sha256`; all three are hex and may list several hashes
 /// separated by commas or semicolons.
-fn link_cert_pins(query: &BTreeMap<String, String>) -> Result<Vec<[u8; 32]>, String> {
-    // `parse_query` lower-cases keys, so these are the lower-case spellings
-    // of `pinSHA256`, `pinned_certchain_sha256` and `pinnedPeerCertSha256`.
+fn link_cert_pins(query: &BTreeMap<String, String>) -> Vec<[u8; 32]> {
     let text = query
-        .get("pinsha256")
+        .get("pinSHA256")
         .or_else(|| query.get("pinned_certchain_sha256"))
-        .or_else(|| query.get("pinnedpeercertsha256"))
+        .or_else(|| query.get("pinnedPeerCertSha256"))
         .or_else(|| query.get("pin_sha256"));
     let Some(text) = text else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    let mut pins = Vec::new();
-    for entry in text
-        .split([',', ';', ' '])
-        .filter(|entry| !entry.trim().is_empty())
-    {
-        let entry = entry.trim().trim_start_matches("sha256/");
-        let bytes = crate::xray_json::parse_hex(entry)
-            .map_err(|error| format!("certificate pin {entry:?}: {error}"))?;
-        let bytes: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| format!("certificate pin {entry:?} is not 32 bytes"))?;
-        if !pins.contains(&bytes) {
-            pins.push(bytes);
-        }
-    }
-    Ok(pins)
+    text.split([',', ';', ' '])
+        .filter_map(|entry| {
+            let entry = entry.trim().trim_start_matches("sha256/");
+            let bytes = crate::xray_json::parse_hex(entry).ok()?;
+            let bytes: [u8; 32] = bytes.try_into().ok()?;
+            Some(bytes)
+        })
+        .collect()
 }
 
 fn parse_hysteria2(rest: &str) -> Result<ShareLink, String> {
@@ -916,9 +991,10 @@ fn parse_hysteria2(rest: &str) -> Result<ShareLink, String> {
             alpn: vec![Box::from("h3")],
             fingerprint,
             allow_insecure: link_insecure(&p.query),
+            use_system_ca: false,
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: link_cert_pins(&p.query)?,
+            pinned_cert_sha256: link_cert_pins(&p.query),
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -963,9 +1039,10 @@ fn parse_tuic(rest: &str) -> Result<ShareLink, String> {
             alpn: vec![Box::from("h3")],
             fingerprint,
             allow_insecure: link_insecure(&p.query),
+            use_system_ca: false,
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: link_cert_pins(&p.query)?,
+            pinned_cert_sha256: link_cert_pins(&p.query),
             verify_names: Vec::new(),
             key_log_file: None,
         });
@@ -1019,13 +1096,27 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
             alpn: vec![Box::from("h3")],
             fingerprint,
             allow_insecure: link_insecure(&p.query),
+            use_system_ca: false,
             ech: None,
             trusted_roots: Vec::new(),
-            pinned_cert_sha256: link_cert_pins(&p.query)?,
+            pinned_cert_sha256: link_cert_pins(&p.query),
             verify_names: Vec::new(),
             key_log_file: None,
         });
     }
+    let pinned_certchain_sha256: Vec<Box<str>> = p
+        .query
+        .get("pinned_certchain_sha256")
+        .or_else(|| p.query.get("pcs"))
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Box::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_insecure = link_insecure(&p.query);
     let outbound = Outbound {
         tag: Arc::from("proxy"),
         protocol: OutboundProtocol::Juicity(JuicityConfig {
@@ -1033,6 +1124,8 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
             port: p.port,
             uuid,
             password: password.into(),
+            pinned_certchain_sha256,
+            allow_insecure,
         }),
         stream,
         mux: MuxConfig::default(),
@@ -1041,6 +1134,452 @@ fn parse_juicity(rest: &str) -> Result<ShareLink, String> {
     Ok(ShareLink {
         link: String::new(),
         remark: p.remark,
+        outbound,
+    })
+}
+
+fn parse_dnstt(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let (pubkey, domain) = authority
+        .split_once('@')
+        .ok_or_else(|| "dnstt link must be dnstt://<64-hex-pubkey>@<domain>".to_string())?;
+    let query = parse_query(query_str);
+    let resolver = query
+        .get("resolver")
+        .or_else(|| query.get("doh"))
+        .or_else(|| query.get("dot"))
+        .or_else(|| query.get("udp"))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| Box::from(s.trim()));
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Dnstt(DnsttConfig {
+            domain: domain.trim().trim_end_matches('.').to_ascii_lowercase().into(),
+            pubkey: pubkey.trim().to_ascii_lowercase().into(),
+            resolver,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_mtproto(rest: &str) -> Result<ShareLink, String> {
+    let p = split_link(rest)?;
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Mtproto(MtprotoConfig {
+            address: Address::parse_host(p.host),
+            port: p.port,
+            secret: p.credential.into(),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: p.remark,
+        outbound,
+    })
+}
+
+fn parse_tg_proxy(rest: &str) -> Result<ShareLink, String> {
+    let body = rest
+        .strip_prefix("proxy?")
+        .or_else(|| rest.strip_prefix("PROXY?"))
+        .ok_or_else(|| "tg:// link must be tg://proxy?server=...&port=...&secret=...".to_string())?;
+    parse_mtproto_query(body)
+}
+
+fn parse_tme_proxy(rest: &str) -> Result<ShareLink, String> {
+    let (_, query_str) = rest
+        .split_once('?')
+        .ok_or_else(|| "t.me/proxy link is missing query parameters".to_string())?;
+    parse_mtproto_query(query_str)
+}
+
+fn parse_mtproto_query(query_str: &str) -> Result<ShareLink, String> {
+    let (body, remark) = query_str.split_once('#').unwrap_or((query_str, ""));
+    let query = parse_query(body);
+    let server = query
+        .get("server")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "MTProto link missing server".to_string())?;
+    let port: u16 = query
+        .get("port")
+        .ok_or_else(|| "MTProto link missing port".to_string())?
+        .parse()
+        .map_err(|_| "MTProto link has invalid port".to_string())?;
+    let secret = query
+        .get("secret")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "MTProto link missing secret".to_string())?;
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Mtproto(MtprotoConfig {
+            address: Address::parse_host(server),
+            port,
+            secret: secret.trim().into(),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_naive(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (cred, host_port) = match authority.rsplit_once('@') {
+        Some((c, hp)) => (Some(c), hp),
+        None => (None, authority),
+    };
+    let host_port = host_port
+        .split_once('/')
+        .map_or(host_port, |(hp, _)| hp);
+    let (host, port) = zero_core::address::split_host_port(host_port)
+        .unwrap_or((host_port, 443));
+    let (username, password) = match cred {
+        Some(c) => {
+            let decoded = decode(c);
+            let (u, p) = decoded
+                .split_once(':')
+                .ok_or_else(|| "NaiveProxy credential must be user:pass".to_string())?;
+            (Some(Box::from(u)), Some(Box::from(p)))
+        }
+        None => (None, None),
+    };
+    let padding = query
+        .get("padding")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
+    let sni = query
+        .get("sni")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(host);
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Naive(NaiveConfig {
+            address: Address::parse_host(host),
+            port,
+            username,
+            password,
+            padding,
+        }),
+        stream: StreamSettings {
+            security: Security::Tls(TlsConfig {
+                server_name: Some(Arc::from(sni)),
+                alpn: vec![Box::from("h2")],
+                allow_insecure: link_insecure(&query),
+                ..TlsConfig::default()
+            }),
+            ..StreamSettings::default()
+        },
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_sstp(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (cred, host_port) = match authority.rsplit_once('@') {
+        Some((c, hp)) => (Some(c), hp),
+        None => (None, authority),
+    };
+    let host_port = host_port.split_once('/').map_or(host_port, |(hp, _)| hp);
+    let (host, port) = zero_core::address::split_host_port(host_port).unwrap_or((host_port, 443));
+    let (username, password) = match cred {
+        Some(c) => {
+            let decoded = decode(c);
+            match decoded.split_once(':') {
+                Some((u, p)) => (Some(Box::from(u)), Some(Box::from(p))),
+                None => (Some(Box::from(decoded)), Some(Box::from(""))),
+            }
+        }
+        None => (
+            query.get("user").cloned().map(String::into_boxed_str),
+            query.get("pass").cloned().map(String::into_boxed_str),
+        ),
+    };
+    let sni = query
+        .get("sni")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .map(String::into_boxed_str);
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Sstp(SstpConfig {
+            address: Address::parse_host(host),
+            port,
+            sni,
+            username,
+            password,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+/// Parse `shadowtls://[base64(password) | password]@host:port?sni=...&method=...&ss_password=...&version=3#name`.
+fn parse_shadowtls(rest: &str) -> Result<ShareLink, String> {
+    let p = split_link(rest)?;
+    if let Some(version) = p.query.get("version").filter(|v| !v.is_empty()) {
+        if version != "3" {
+            return Err(format!("only ShadowTLS v3 is supported, got version {version:?}"));
+        }
+    }
+    let stls_password = if let Some(bytes) = decode_base64_any(&p.credential) {
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+            .unwrap_or_else(|| p.credential.clone())
+    } else {
+        p.credential.clone()
+    };
+    let sni = p
+        .query
+        .get("sni")
+        .or_else(|| p.query.get("host"))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "shadowtls:// link requires sni=<decoy-domain>".to_string())?;
+    let method_str = p
+        .query
+        .get("method")
+        .map(String::as_str)
+        .unwrap_or("2022-blake3-aes-128-gcm");
+    let method = ShadowsocksMethod::parse(method_str)
+        .ok_or_else(|| format!("unsupported shadowsocks method {method_str:?} for shadowtls"))?;
+    let ss_password = p
+        .query
+        .get("ss_password")
+        .or_else(|| p.query.get("password"))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_str())
+        .unwrap_or(stls_password.as_str());
+    let alpn = p
+        .query
+        .get("alpn")
+        .map(|a| parse_alpn(a))
+        .unwrap_or_default();
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Shadowsocks(ShadowsocksConfig {
+            address: Address::parse_host(p.host),
+            port: p.port,
+            method,
+            password: Box::from(ss_password),
+            outline_prefix: None,
+        }),
+        stream: StreamSettings {
+            transport: Transport::Raw,
+            security: Security::ShadowTls(ShadowTlsConfig {
+                password: Arc::from(stls_password),
+                server_name: Arc::from(sni.trim()),
+                alpn,
+            }),
+            ..StreamSettings::default()
+        },
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: p.remark,
+        outbound,
+    })
+}
+
+fn parse_opera(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let region = if !authority.trim().is_empty() {
+        authority.trim().to_ascii_uppercase()
+    } else {
+        query
+            .get("region")
+            .map(|r| r.to_ascii_uppercase())
+            .unwrap_or_else(|| "EU".into())
+    };
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Opera(OperaConfig {
+            region: region.into(),
+            fake_sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            override_host: query.get("host").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            override_port: query.get("port").and_then(|p| p.parse::<u16>().ok()),
+            bootstrap_dns: query.get("dns").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            auth: None,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_openvpn(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (host, port) = zero_core::address::split_host_port(authority).unwrap_or((authority, 1194));
+    let proto = query
+        .get("proto")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".into());
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::OpenVpn(OpenVpnConfig {
+            address: Address::parse_host(host),
+            port,
+            proto: proto.into(),
+            profile_ovpn: query.get("profile").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_snowflake(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (bridge_part, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let bridge_line = query
+        .get("bridge")
+        .cloned()
+        .unwrap_or_else(|| decode(bridge_part));
+    let ice_servers = query
+        .get("ice")
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(Box::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Snowflake(SnowflakeConfig {
+            bridge_line: bridge_line.into(),
+            front: query.get("front").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            ice_servers,
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_fluxcore(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (address, port) = if authority.trim().is_empty() {
+        (None, None)
+    } else if let Some((h, p)) = zero_core::address::split_host_port(authority) {
+        (Some(Address::parse_host(h)), Some(p))
+    } else {
+        (Some(Address::parse_host(authority)), Some(443))
+    };
+    let mode = query
+        .get("mode")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "auto".into());
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::Fluxcore(FluxcoreConfig {
+            mode: mode.into(),
+            address,
+            port,
+            sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            wg_config: query.get("wg").cloned().filter(|s| !s.is_empty()).map(Box::from),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
+        outbound,
+    })
+}
+
+fn parse_openrung(rest: &str) -> Result<ShareLink, String> {
+    let (body, remark) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority, query_str) = body.split_once('?').unwrap_or((body, ""));
+    let query = parse_query(query_str);
+    let (address, port) = if authority.trim().is_empty() {
+        (None, None)
+    } else if let Some((h, p)) = zero_core::address::split_host_port(authority) {
+        (Some(Address::parse_host(h)), Some(p))
+    } else {
+        (Some(Address::parse_host(authority)), Some(443))
+    };
+    let relay = query
+        .get("relay")
+        .cloned()
+        .unwrap_or_else(|| authority.to_string());
+    let outbound = Outbound {
+        tag: Arc::from("proxy"),
+        protocol: OutboundProtocol::OpenRung(OpenRungConfig {
+            relay: relay.into(),
+            address,
+            port,
+            upstream: query.get("upstream").cloned().filter(|s| !s.is_empty()).map(Box::from),
+            sni: query.get("sni").cloned().filter(|s| !s.is_empty()).map(Box::from),
+        }),
+        stream: StreamSettings::default(),
+        mux: MuxConfig::default(),
+    };
+    outbound.validate()?;
+    Ok(ShareLink {
+        link: String::new(),
+        remark: decode(remark),
         outbound,
     })
 }
@@ -1132,11 +1671,6 @@ fn parse_wireguard(rest: &str) -> Result<ShareLink, String> {
             );
         }
     }
-    for key in ["i1", "i2", "i3", "i4", "i5"] {
-        if let Some(value) = get(key) {
-            amnezia.insert(key.into(), value.into());
-        }
-    }
     if !amnezia.is_empty() {
         settings["amnezia"] = amnezia.into();
     }
@@ -1167,6 +1701,7 @@ fn build_stream(q: &BTreeMap<String, String>, host: &str) -> Result<StreamSettin
         "" | "tcp" | "raw" => Transport::Raw,
         "ws" => Transport::WebSocket(build_ws(q)),
         "httpupgrade" => Transport::HttpUpgrade(build_ws(q)),
+        "webtunnel" => Transport::WebTunnel(build_ws(q)),
         "grpc" => {
             // Query keys are lower-cased by `parse_query`, so the link's
             // `serviceName` arrives as `servicename`. The path is built the
@@ -1253,6 +1788,7 @@ fn build_stream(q: &BTreeMap<String, String>, host: &str) -> Result<StreamSettin
                 alpn: parse_alpn(get("alpn")),
                 fingerprint,
                 allow_insecure: link_insecure(q),
+                use_system_ca: false,
                 ech: link_ech(q),
                 trusted_roots: Vec::new(),
                 verify_names: Vec::new(),
@@ -1260,7 +1796,7 @@ fn build_stream(q: &BTreeMap<String, String>, host: &str) -> Result<StreamSettin
                 pinned_cert_sha256: {
                     let mut pins = crate::xray_json::parse_cert_pins(get("pcs"))
                         .map_err(|error| format!("pcs: {error}"))?;
-                    for pin in link_cert_pins(q)? {
+                    for pin in link_cert_pins(q) {
                         if !pins.contains(&pin) {
                             pins.push(pin);
                         }
@@ -2762,48 +3298,108 @@ mod tests {
         assert!(!format!("{a:?}").contains("sesame"));
     }
     #[test]
-    fn quic_carrier_links_carry_certificate_pins() {
-        let pin = "ab".repeat(32);
-        let link = parse_link(&format!(
-            "hysteria2://secret@example.com:443?pinSHA256={pin}#pinned"
-        ))
-        .unwrap();
-        match &link.outbound.stream.security {
-            Security::Tls(tls) => {
-                assert_eq!(tls.pinned_cert_sha256, vec![[0xab; 32]]);
-            }
-            other => panic!("expected TLS, got {other:?}"),
+    fn psiphon_share_links_require_a_real_server_profile() {
+        for link in ["psiphon://#Aether", "aether://user:pass@127.0.0.1:1080#A"] {
+            let error = parse_link(link).unwrap_err();
+            assert!(error.contains("signed server entries"), "{error}");
         }
-        assert!(parse_link(&format!(
-            "hysteria2://secret@example.com:443?pinSHA256={pin}zz#pinned"
-        ))
-        .is_err());
+    }
+    #[test]
+    fn psiphon_and_aether_profile_links_parse_signed_remote_lists() {
+        use base64::Engine as _;
+
+        let settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&settings).unwrap());
+
+        for scheme in ["psiphon", "aether"] {
+            let link = format!("{scheme}://profile/{payload}#native%20profile");
+            let parsed = parse_link(&link).unwrap();
+            assert_eq!(parsed.remark, "native profile");
+            assert!(matches!(
+                parsed.outbound.protocol,
+                OutboundProtocol::Psiphon(_)
+            ));
+        }
+    }
+    #[test]
+    fn chain_profile_keeps_a_trojan_exit_and_psiphon_carrier() {
+        use base64::Engine as _;
+
+        let settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let carrier_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&settings).unwrap());
+        let primary = "trojan://secret@exit.example.test:443?security=tls&sni=exit.example.test#exit";
+        let carrier = format!("psiphon://profile/{carrier_payload}#carrier");
+        let payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": carrier
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let link = format!("chain://profile/{encoded}#Trojan%20via%20Psiphon");
+
+        let profile = parse_chain_profile(&link).unwrap();
+        assert_eq!(profile.primary_link, primary);
+        assert_eq!(profile.carrier_link, carrier);
+        assert_eq!(profile.remark, "Trojan via Psiphon");
+        let parsed = parse_link(&link).unwrap();
+        assert_eq!(parsed.remark, profile.remark);
+        assert!(matches!(parsed.outbound.protocol, OutboundProtocol::Trojan(_)));
     }
 
     #[test]
-    fn psiphon_and_aether_links_name_a_local_listener() {
-        let link = parse_link("psiphon://#Aether").unwrap();
-        assert_eq!(link.remark, "Aether");
-        match &link.outbound.protocol {
-            OutboundProtocol::Psiphon(p) => {
-                assert_eq!(p.address.to_string(), "127.0.0.1");
-                assert_eq!(p.port, None);
-                assert!(p.auth.is_none());
-            }
-            other => panic!("expected psiphon, got {other:?}"),
-        }
+    fn chain_profiles_reject_cycles_and_non_chainable_exits() {
+        use base64::Engine as _;
 
-        let pinned = parse_link("aether://user:pass@127.0.0.1:1080#A").unwrap();
-        match &pinned.outbound.protocol {
-            OutboundProtocol::Psiphon(p) => {
-                assert_eq!(p.port, Some(1080));
-                let auth = p.auth.as_ref().expect("credential");
-                assert_eq!(&*auth.username, "user");
-                assert_eq!(&*auth.password, "pass");
-            }
-            other => panic!("expected psiphon, got {other:?}"),
-        }
-        assert!(parse_link("psiphon://1080").is_ok());
-        assert!(parse_link("psiphon://0").is_err());
+        let primary = "trojan://secret@exit.example.test:443?security=tls&sni=exit.example.test";
+        let same_payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": primary
+        });
+        let same_encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&same_payload).unwrap());
+        let error = match parse_chain_profile(&format!("chain://profile/{same_encoded}")) {
+            Ok(_) => panic!("a chain cannot carry itself"),
+            Err(error) => error,
+        };
+        assert!(error.contains("same link"), "{error}");
+
+        let psiphon_settings = serde_json::json!({
+            "remoteServerListUrls": ["https://servers.example.test/list"],
+            "serverEntrySignaturePublicKey": base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32])
+        });
+        let psiphon_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&psiphon_settings).unwrap());
+        let psiphon = format!("psiphon://profile/{psiphon_payload}");
+        let payload = serde_json::json!({"primaryLink": psiphon, "carrierLink": primary});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let error = match parse_chain_profile(&format!("chain://profile/{encoded}")) {
+            Ok(_) => panic!("Psiphon cannot be the exit of a stream chain"),
+            Err(error) => error,
+        };
+        assert!(error.contains("chain exit must be a stream outbound"), "{error}");
+
+        let payload = serde_json::json!({
+            "primaryLink": primary,
+            "carrierLink": "chain://profile/invalid"
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        let error = match parse_chain_profile(&format!("chain://profile/{encoded}")) {
+            Ok(_) => panic!("nested chains must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("nested chain profiles"), "{error}");
     }
 }

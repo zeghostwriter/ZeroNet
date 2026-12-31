@@ -4,13 +4,16 @@
 //! `RuntimeConfig`. The runtime never sees a `serde_json::Value`
 //! (RESEARCH-01 §4).
 
+pub mod clash_import;
 pub mod dns;
+pub mod firewall;
 pub mod iran;
 pub mod merge;
 pub mod model;
 pub mod presets;
 pub mod routing;
 pub mod share_link;
+pub mod singbox_import;
 pub mod xhttp;
 pub mod xray_json;
 
@@ -19,7 +22,8 @@ pub use model::*;
 pub use presets::{AntiSanctionDns, IranPreset, LocalDns, RemoteDns, RuleAction, UserRule};
 pub use share_link::{parse_link, parse_subscription, ShareLink};
 pub use xray_json::{
-    compile_config, nested_outbound, parse_config, parse_config_array, Diagnostic, ParseOutput,
+    compile_config, nested_outbound, parse_config, parse_config_array, parse_inbound_client,
+    parse_shadowsocks_client, Diagnostic, ParseOutput,
 };
 
 /// Trojan's wire credential: lowercase hex of SHA-224 over the password.

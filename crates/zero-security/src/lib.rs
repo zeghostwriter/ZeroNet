@@ -5,6 +5,8 @@
 //! ordinary TLS (RESEARCH-01 §13).
 
 pub mod fingerprint;
+pub mod keys;
+pub mod pin;
 pub mod reality;
 pub mod reality_compat;
 pub mod server;
@@ -15,6 +17,10 @@ mod utls_profiles;
 mod utls_shaping;
 
 pub use fingerprint::FingerprintProfile;
+pub use pin::{
+    cert_sha256, parse_sha256_pin, parse_sha256_pins, DangerousNoVerify, PinError, PinMode,
+    PinPolicy, PinVerifier,
+};
 pub use reality::{connect as reality_connect, RealityParams};
 pub use reality_compat::{
     family_supports_reality, named_profile_supports_reality, RealityCompatibility,

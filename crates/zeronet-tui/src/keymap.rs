@@ -70,6 +70,8 @@ pub enum Command {
     GoLedger,
     /// Self-test and repair.
     GoDiagnostics,
+    /// The 30-engine catalog and Auto order.
+    GoEngines,
     MoveUp,
     MoveDown,
     PageUp,
@@ -158,6 +160,7 @@ impl Command {
             Command::GoServers => "Go to My server",
             Command::GoLedger => "Go to Ledger",
             Command::GoDiagnostics => "Go to Diagnostics",
+            Command::GoEngines => "Go to Engines",
             Command::MoveUp => "Move up",
             Command::MoveDown => "Move down",
             Command::PageUp => "Page up",
@@ -350,6 +353,7 @@ pub fn resolve(key: KeyEvent, context: InputContext) -> Option<Command> {
         KeyCode::Char('3') if !ctrl => Some(Command::GoScanner),
         KeyCode::Char('4') if !ctrl => Some(Command::GoSettings),
         KeyCode::Char('5') if !ctrl => Some(Command::GoActivity),
+        KeyCode::Char('9') if !ctrl => Some(Command::GoEngines),
         KeyCode::Char(',') if ctrl => Some(Command::GoSettings),
 
         // ---- movement, arrows plus vim keys
@@ -447,6 +451,7 @@ pub fn help_sections() -> Vec<(&'static str, Vec<Binding>)> {
                 b("6", Command::GoSettings),
                 b("7", Command::GoLedger),
                 b("8", Command::GoDiagnostics),
+                b("9", Command::GoEngines),
                 b("↑ ↓ / k j", Command::MoveUp),
                 b("Home / End", Command::MoveToTop),
                 b("Ctrl+F or /", Command::Find),

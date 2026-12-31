@@ -48,6 +48,9 @@ pub struct TlsParams {
     /// Accept any certificate: Xray's `allowInsecure`. Only ever set from a
     /// link or config that says so itself (see [`TlsParams::with_insecure`]).
     pub insecure: bool,
+    /// Also trust the operating system's certificate store (Xray's
+    /// `useSystemCA`). Added to the public roots, never replacing them.
+    pub use_system_ca: bool,
     /// SHA-256 hashes the server's certificate chain must contain (see
     /// [`TlsParams::with_pinned_certs`]). Empty means no pinning.
     pub pinned: Vec<[u8; 32]>,
@@ -108,6 +111,7 @@ impl TlsParams {
             ech_server_name: None,
             extra_roots: Vec::new(),
             insecure: false,
+            use_system_ca: false,
             pinned: Vec::new(),
             hello_version: None,
             verifier: None,
@@ -153,6 +157,11 @@ impl TlsParams {
     /// trades protection from an on-path attacker for reaching servers with a
     /// self-signed certificate or a name that does not match (a Worker behind
     /// a custom CDN address). Never the default; a link has to ask.
+    pub fn with_system_ca(mut self, yes: bool) -> Self {
+        self.use_system_ca = yes;
+        self
+    }
+
     pub fn with_insecure(mut self, insecure: bool) -> Self {
         self.insecure = insecure;
         self
@@ -237,6 +246,8 @@ struct ConfigKey {
     /// Part of the key for the same reason as `extra_roots`: a config that
     /// accepts any certificate must never be handed to a verifying outbound.
     insecure: bool,
+    /// Part of the key: trusting the host store changes what verifies.
+    use_system_ca: bool,
     /// Part of the key: a pinned config must never serve an unpinned outbound.
     pinned: Vec<[u8; 32]>,
     /// Part of the key: the names a certificate may carry change who a
@@ -349,6 +360,7 @@ pub fn try_client_config(params: &TlsParams) -> Result<Arc<ClientConfig>, Failur
         ech_config_list: params.ech_config_list.clone(),
         extra_roots: params.extra_roots.clone(),
         insecure: params.insecure,
+        use_system_ca: params.use_system_ca,
         pinned: params.pinned.clone(),
         verify_names: params.verify_names.clone(),
         key_log: params.key_log.clone(),
@@ -424,6 +436,12 @@ fn build_client_config(params: &TlsParams) -> Result<ClientConfig, String> {
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    if params.use_system_ca {
+        let native = rustls_native_certs::load_native_certs();
+        for certificate in native.certs {
+            let _ = roots.add(certificate);
+        }
+    }
     for (index, anchor) in params.extra_roots.iter().enumerate() {
         let certificates = parse_trust_anchor(anchor)
             .map_err(|error| format!("additional trust anchor {index}: {error}"))?;
@@ -1145,6 +1163,7 @@ mod tests {
             ech_config_list: Some(index.to_be_bytes().to_vec()),
             extra_roots: Vec::new(),
             insecure: false,
+            use_system_ca: false,
             pinned: Vec::new(),
             verify_names: Vec::new(),
             key_log: None,
@@ -1355,6 +1374,17 @@ mod tests {
     /// The named Chrome 155 profile sends the newer signature algorithms and
     /// the trust-anchor IDs, while the default alias keeps the older shape.
     #[test]
+    fn system_ca_is_opt_in_and_builds() {
+        let plain = TlsParams::new("example.com");
+        assert!(!plain.use_system_ca);
+        let opted = TlsParams::new("example.com").with_system_ca(true);
+        assert!(opted.use_system_ca);
+        // Loading the host store must not panic or fail the config build when
+        // the machine has no certificates at all.
+        let _ = client_config(&opted);
+    }
+
+    #[test]
     fn chrome_155_sends_its_version_specific_fields() {
         use crate::utls_profiles::CHROME_155_TRUST_ANCHORS;
 
@@ -1374,10 +1404,8 @@ mod tests {
             .expect("a signature_algorithms extension");
         assert_eq!(sigalgs.1.len(), 2 + 12 * 2);
         let ids: Vec<u16> = sigalgs.1[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_be_bytes(*pair))
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         assert_eq!(ids[0] & 0x0f0f, 0x0a0a, "the first entry is GREASE");
         assert_eq!(

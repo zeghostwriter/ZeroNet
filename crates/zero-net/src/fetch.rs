@@ -15,6 +15,7 @@
 //!   the entire reason a cached rule-set can otherwise fail to parse with a
 //!   bare "unexpected EOF" long after the download that caused it.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,6 +141,28 @@ pub async fn fetch_with(
     validators: &Validators,
     options: &FetchOptions,
 ) -> Result<Fetched, FetchError> {
+    fetch_with_connector(url, limits, validators, options, |host, port| async move {
+        connect_direct(&host, port).await
+    })
+    .await
+}
+
+/// [`fetch_with`] using a caller-supplied TCP dialer for each URL and redirect.
+///
+/// The dialer receives an owned host and port and returns a raw TCP stream.
+/// HTTPS TLS, HTTP framing, redirects, decompression and response limits stay
+/// enforced here; this is for clients that must reach the host through a proxy.
+pub async fn fetch_with_connector<F, Fut>(
+    url: &str,
+    limits: &FetchLimits,
+    validators: &Validators,
+    options: &FetchOptions,
+    mut connect: F,
+) -> Result<Fetched, FetchError>
+where
+    F: FnMut(String, u16) -> Fut,
+    Fut: Future<Output = Result<tokio::net::TcpStream, FetchError>>,
+{
     let deadline = tokio::time::Instant::now() + limits.timeout;
     let mut current = url.to_string();
     for _ in 0..=limits.max_redirects {
@@ -147,7 +170,12 @@ pub async fn fetch_with(
         if remaining.is_zero() {
             return Err(FetchError::Timeout(limits.timeout));
         }
-        match timeout(remaining, fetch_once(&current, limits, validators, options)).await {
+        match timeout(
+            remaining,
+            fetch_once(&current, limits, validators, options, &mut connect),
+        )
+        .await
+        {
             Err(_) => return Err(FetchError::Timeout(limits.timeout)),
             Ok(Err(error)) => return Err(error),
             Ok(Ok(Outcome::Done(fetched))) => return Ok(fetched),
@@ -372,48 +400,62 @@ fn body_request(
     Ok(request)
 }
 
-async fn fetch_once(
+async fn fetch_once<F, Fut>(
     url: &str,
     limits: &FetchLimits,
     validators: &Validators,
     options: &FetchOptions,
-) -> Result<Outcome, FetchError> {
+    connect: &mut F,
+) -> Result<Outcome, FetchError>
+where
+    F: FnMut(String, u16) -> Fut,
+    Fut: Future<Output = Result<tokio::net::TcpStream, FetchError>>,
+{
     let target = parse_target(url)?;
     let request = request_bytes(&target, validators, options);
-    send_once(&target, &request, limits).await
+    let stream = connect(target.host.clone(), target.port).await?;
+    send_on_stream(&target, &request, limits, stream).await
 }
 
-/// Connect to `target` (TLS when it is https) and exchange one request.
-async fn send_once(
-    target: &Target,
-    request: &[u8],
-    limits: &FetchLimits,
-) -> Result<Outcome, FetchError> {
-    // Resolved first so the socket exists before it connects: the host has to
-    // be given the chance to exempt it from the tunnel, and
-    // `TcpStream::connect` offers no such moment (`zero_core::platform`).
-    let resolved: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((target.host.as_str(), target.port))
-            .await
-            .map_err(|source| FetchError::Connect {
-                host: target.host.clone(),
-                source,
-            })?
-            .collect();
-    // Raced with per-candidate timeouts (and protected sockets) rather than
-    // tried one by one: a single blackholed address used to consume the
-    // whole fetch deadline before the next one was even attempted.
-    let stream = crate::dial::dial_tcp(
+/// Resolve and connect one target directly, using the protected socket path.
+async fn connect_direct(host: &str, port: u16) -> Result<tokio::net::TcpStream, FetchError> {
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|source| FetchError::Connect {
+            host: host.to_owned(),
+            source,
+        })?
+        .collect();
+    crate::dial::dial_tcp(
         &resolved,
         &crate::dial::RacePolicy::default(),
         &crate::dial::SocketOptions::default(),
     )
     .await
+    .map(|outcome| outcome.stream)
     .map_err(|failure| FetchError::Connect {
-        host: target.host.clone(),
+        host: host.to_owned(),
         source: std::io::Error::other(failure.to_string()),
-    })?
-    .stream;
+    })
+}
+
+/// Connect directly before delegating to the common HTTP/TLS exchange.
+async fn send_once(
+    target: &Target,
+    request: &[u8],
+    limits: &FetchLimits,
+) -> Result<Outcome, FetchError> {
+    let stream = connect_direct(&target.host, target.port).await?;
+    send_on_stream(target, request, limits, stream).await
+}
+
+/// Add verified TLS when the target is HTTPS, then exchange one request.
+async fn send_on_stream(
+    target: &Target,
+    request: &[u8],
+    limits: &FetchLimits,
+    stream: tokio::net::TcpStream,
+) -> Result<Outcome, FetchError> {
     if target.tls {
         let connector = tokio_rustls::TlsConnector::from(tls_config());
         let server_name = rustls_pki_types::ServerName::try_from(target.host.clone())
@@ -735,6 +777,31 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn custom_dialer_supplies_the_tcp_connection_for_the_target_host() {
+        let url = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let target = parse_target(&url).unwrap();
+        let port = target.port;
+        let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let url = format!("http://origin.invalid:{port}/list");
+        let fetched = fetch_with_connector(
+            &url,
+            &FetchLimits::default(),
+            &Validators::default(),
+            &FetchOptions::default(),
+            move |host, target_port| async move {
+                assert_eq!(host, "origin.invalid");
+                assert_eq!(target_port, port);
+                tokio::net::TcpStream::connect(address)
+                    .await
+                    .map_err(|source| FetchError::Connect { host, source })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(fetched, Fetched::Body { body, .. } if body == b"ok"));
     }
 
     /// The regression that matters: a short body must not reach the caller as

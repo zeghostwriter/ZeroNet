@@ -12,6 +12,7 @@ tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 webpki-roots = { workspace = true }
+rustls-native-certs = { workspace = true }
 bytes = { workspace = true }
 tracing = { workspace = true }
 x25519-dalek = { workspace = true }

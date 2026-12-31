@@ -275,7 +275,10 @@ async fn connect_authenticated_with(
                                     break;
                                 }
                                 Ok(Err(error)) => last_error = Some(error.to_string()),
-                                Err(_) => last_error = Some("handshake timed out".to_string()),
+                                Err(_) => {
+                                    last_error =
+                                        Some("handshake timed out".to_string())
+                                }
                             }
                         }
                     }
@@ -313,9 +316,12 @@ async fn connect_authenticated_with(
     if let Some(accepted) = zero_rtt {
         // The authentication went out as early data; it only counts if the
         // server took it. Rejected, the streams it used are gone.
-        let accepted = tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, accepted)
-            .await
-            .unwrap_or(false);
+        let accepted = tokio::time::timeout(
+            crate::relay::QUIC_HANDSHAKE_TIMEOUT,
+            accepted,
+        )
+        .await
+        .unwrap_or(false);
         if !accepted {
             connection.close(0u32.into(), b"0-RTT rejected");
             return Err(format!("Hysteria2 {ZERO_RTT_REJECTED}"));
@@ -563,19 +569,22 @@ pub async fn connect(
         recv.read_exact(&mut message)
             .await
             .map_err(|error| format!("Hysteria2 response message: {error}"))?;
-        let padding_len = read_varint(&mut recv).await?;
-        if padding_len > 4096 {
-            return Err("Hysteria2 response padding is too large".to_string());
-        }
-        let mut padding = vec![0u8; padding_len as usize];
-        recv.read_exact(&mut padding)
-            .await
-            .map_err(|error| format!("Hysteria2 response padding: {error}"))?;
         Ok::<_, String>((status, message))
     };
-    let (status, message) = tokio::time::timeout(crate::relay::QUIC_HANDSHAKE_TIMEOUT, exchange)
+    let (status, message) = tokio::time::timeout(
+        crate::relay::QUIC_HANDSHAKE_TIMEOUT,
+        exchange,
+    )
+    .await
+    .map_err(|_| "Hysteria2 TCP request timed out".to_string())??;
+    let padding_len = read_varint(&mut recv).await?;
+    if padding_len > 4096 {
+        return Err("Hysteria2 response padding is too large".into());
+    }
+    let mut padding = vec![0u8; padding_len as usize];
+    recv.read_exact(&mut padding)
         .await
-        .map_err(|_| "Hysteria2 TCP request timed out".to_string())??;
+        .map_err(|error| format!("Hysteria2 response padding: {error}"))?;
     if status != 0 {
         return Err(format!(
             "Hysteria2 TCP request rejected: {}",
@@ -591,11 +600,15 @@ pub async fn connect(
     Ok(boxed(app))
 }
 
+/// A proxy stream or datagram, with the password its connection logged in
+/// with: the server checks that it is still a valid one, since a connection
+/// outlives any change to the accounts.
 pub enum Accepted {
     Tcp {
         stream: BoxStream,
         destination: Destination,
         peer: SocketAddr,
+        password: Arc<str>,
     },
     Udp {
         connection: h3_quinn::quinn::Connection,
@@ -604,6 +617,7 @@ pub enum Accepted {
         destination: Destination,
         payload: Vec<u8>,
         peer: SocketAddr,
+        password: Arc<str>,
     },
 }
 
@@ -634,6 +648,38 @@ pub struct Acceptor {
     sender: tokio::sync::mpsc::Sender<Result<Accepted, String>>,
 }
 
+/// Wrap a bound UDP socket with optional Salamander obfuscation/de-obfuscation
+/// and construct a QUIC server endpoint for Hysteria2 inbounds.
+pub fn wrap_server_socket(
+    socket: std::net::UdpSocket,
+    server_config: h3_quinn::quinn::ServerConfig,
+    salamander: Option<&crate::salamander::Salamander>,
+) -> std::io::Result<h3_quinn::quinn::Endpoint> {
+    use h3_quinn::quinn::Runtime;
+    let mut wrapped = h3_quinn::quinn::TokioRuntime.wrap_udp_socket(socket)?;
+    if let Some(salamander) = salamander {
+        wrapped = crate::salamander::ObfuscatedSocket::wrap(wrapped, salamander.clone());
+    }
+    h3_quinn::quinn::Endpoint::new_with_abstract_socket(
+        h3_quinn::quinn::EndpointConfig::default(),
+        Some(server_config),
+        wrapped,
+        Arc::new(h3_quinn::quinn::TokioRuntime),
+    )
+}
+
+/// Bind a UDP socket on `bind` and return a Hysteria2 server QUIC endpoint,
+/// optionally wrapping every inbound/outbound UDP datagram with Salamander.
+pub fn bind_server_endpoint(
+    bind: SocketAddr,
+    server_config: h3_quinn::quinn::ServerConfig,
+    salamander: Option<&crate::salamander::Salamander>,
+) -> std::io::Result<h3_quinn::quinn::Endpoint> {
+    let socket = std::net::UdpSocket::bind(bind)?;
+    zero_core::platform::protect_socket(&socket)?;
+    wrap_server_socket(socket, server_config, salamander)
+}
+
 impl Acceptor {
     pub fn new(endpoint: h3_quinn::quinn::Endpoint) -> Self {
         let (sender, accepted) = tokio::sync::mpsc::channel(ACCEPT_QUEUE);
@@ -645,6 +691,17 @@ impl Acceptor {
         }
     }
 
+    /// Bind a Hysteria2 inbound endpoint directly with optional Salamander
+    /// UDP obfuscation/de-obfuscation.
+    pub fn bind(
+        bind: SocketAddr,
+        server_config: h3_quinn::quinn::ServerConfig,
+        salamander: Option<&crate::salamander::Salamander>,
+    ) -> std::io::Result<Self> {
+        let endpoint = bind_server_endpoint(bind, server_config, salamander)?;
+        Ok(Self::new(endpoint))
+    }
+
     /// Answer visitors who are not Hysteria2 clients as the website
     /// `masquerade` describes, instead of with a bare 404.
     pub fn with_masquerade(mut self, masquerade: crate::masquerade::Masquerade) -> Self {
@@ -654,9 +711,12 @@ impl Acceptor {
 
     /// Wait for the next proxy stream or datagram. `Err` reports one rejected
     /// connection or request and is not fatal; `Ok(None)` means the endpoint
-    /// closed. `passwords` applies to connections accepted from this call on.
-    pub async fn accept(&mut self, passwords: &[Box<str>]) -> Result<Option<Accepted>, String> {
-        let passwords: Arc<[Box<str>]> = passwords.into();
+    /// closed. `passwords` applies to connections accepted from this call on;
+    /// it is shared, not copied, so a caller keeps one per configuration.
+    pub async fn accept(
+        &mut self,
+        passwords: &Arc<[Box<str>]>,
+    ) -> Result<Option<Accepted>, String> {
         loop {
             tokio::select! {
                 biased;
@@ -674,7 +734,7 @@ impl Acceptor {
                     };
                     tokio::spawn(serve_connection(
                         incoming,
-                        Arc::clone(&passwords),
+                        Arc::clone(passwords),
                         self.masquerade.clone(),
                         self.sender.clone(),
                     ));
@@ -696,8 +756,8 @@ async fn serve_connection(
     )
     .await
     .unwrap_or_else(|_| Err("Hysteria2 handshake or authentication timed out".into()));
-    let connection = match authenticated {
-        Ok(connection) => connection,
+    let (connection, password) = match authenticated {
+        Ok(authenticated) => authenticated,
         Err(error) => {
             let _ = out.send(Err(error)).await;
             return;
@@ -712,11 +772,14 @@ async fn serve_connection(
                     return;
                 };
                 let out = out.clone();
+                let password = Arc::clone(&password);
                 tokio::spawn(async move {
-                    let accepted =
-                        timeout(SERVER_REQUEST_TIMEOUT, accept_tcp_stream(send, recv, peer))
-                            .await
-                            .unwrap_or_else(|_| Err("Hysteria2 TCP request timed out".into()));
+                    let accepted = timeout(
+                        SERVER_REQUEST_TIMEOUT,
+                        accept_tcp_stream(send, recv, peer, password),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err("Hysteria2 TCP request timed out".into()));
                     let _ = out.send(accepted).await;
                 });
             }
@@ -732,6 +795,7 @@ async fn serve_connection(
                         destination,
                         payload,
                         peer,
+                        password: Arc::clone(&password),
                     },
                 );
                 if out.send(accepted).await.is_err() {
@@ -751,7 +815,7 @@ async fn authenticate_connection(
     incoming: h3_quinn::quinn::Incoming,
     passwords: &[Box<str>],
     masquerade: Option<Arc<crate::masquerade::Masquerade>>,
-) -> Result<h3_quinn::quinn::Connection, String> {
+) -> Result<(h3_quinn::quinn::Connection, Arc<str>), String> {
     let connection = incoming
         .await
         .map_err(|error| format!("Hysteria2 QUIC handshake: {error}"))?;
@@ -769,13 +833,18 @@ async fn authenticate_connection(
         .resolve_request()
         .await
         .map_err(|error| format!("Hysteria2 auth request: {error}"))?;
-    let valid = request.method() == http::Method::POST
-        && request.uri() == AUTH_URI
-        && request
-            .headers()
-            .get("hysteria-auth")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| passwords.iter().any(|password| password.as_ref() == value));
+    let matched: Option<Arc<str>> = (request.method() == http::Method::POST
+        && request.uri() == AUTH_URI)
+        .then(|| {
+            request
+                .headers()
+                .get("hysteria-auth")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| passwords.iter().find(|password| password.as_ref() == value))
+                .map(|password| Arc::from(&**password))
+        })
+        .flatten();
+    let valid = matched.is_some();
     // Not a login: with a masquerade set, this is a visitor to a website, and
     // is served as one on its own task, however long it stays.
     if let (false, Some(masquerade)) = (valid, masquerade) {
@@ -814,7 +883,7 @@ async fn authenticate_connection(
         let _h3_conn = h3_conn;
         h3_hold.closed().await;
     });
-    Ok(connection)
+    Ok((connection, matched.expect("checked valid above")))
 }
 
 /// Read one TCP request from a freshly accepted stream and answer it.
@@ -822,6 +891,7 @@ async fn accept_tcp_stream(
     mut send: h3_quinn::quinn::SendStream,
     mut recv: h3_quinn::quinn::RecvStream,
     peer: SocketAddr,
+    password: Arc<str>,
 ) -> Result<Accepted, String> {
     if read_varint(&mut recv).await? != TCP_REQUEST {
         return Err("invalid Hysteria2 TCP request type".into());
@@ -863,6 +933,7 @@ async fn accept_tcp_stream(
         stream: boxed(app),
         destination,
         peer,
+        password,
     })
 }
 
@@ -933,5 +1004,109 @@ mod tests {
         let mut frame = encode_udp_datagram(1, 1, &destination, b"part").unwrap();
         frame[7] = 2;
         assert!(decode_udp_datagram(&frame).is_err());
+    }
+
+    const TEST_CA_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-ca.pem");
+    const TEST_CERT_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-cert.pem");
+    const TEST_KEY_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-key.pem");
+
+    #[tokio::test]
+    async fn hysteria2_inbound_accepts_salamander_obfuscated_tcp_and_udp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sal = crate::salamander::Salamander::new("hysteria-obfs-pw").unwrap();
+        let mut server_tls =
+            (*zero_security::server::server_config(TEST_CERT_PEM, TEST_KEY_PEM, &["h3".into()])
+                .unwrap())
+            .clone();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_srv = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
+            h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let endpoint = bind_server_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            quic_srv,
+            Some(&sal),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let mut acceptor = Acceptor::new(endpoint);
+        let passwords: Arc<[Box<str>]> = Arc::from(vec!["hy2-pass".into()]);
+
+        let srv = tokio::spawn(async move {
+            let mut tcp_done = false;
+            let mut udp_done = false;
+            while !(tcp_done && udp_done) {
+                match acceptor.accept(&passwords).await {
+                    Ok(Some(Accepted::Tcp { mut stream, .. })) => {
+                        let mut buf = [0u8; 10];
+                        stream.read_exact(&mut buf).await.unwrap();
+                        assert_eq!(&buf, b"sal-tcp-ok");
+                        stream.write_all(b"sal-tcp-re").await.unwrap();
+                        stream.flush().await.unwrap();
+                        tcp_done = true;
+                    }
+                    Ok(Some(Accepted::Udp {
+                        connection,
+                        session_id,
+                        packet_id,
+                        destination,
+                        payload,
+                        ..
+                    })) => {
+                        assert_eq!(&payload, b"sal-udp");
+                        let reply =
+                            encode_udp_datagram(session_id, packet_id, &destination, b"udp-ack")
+                                .unwrap();
+                        connection.send_datagram(Bytes::from(reply)).unwrap();
+                        udp_done = true;
+                    }
+                    Ok(None) => break,
+                    Err(_) => continue,
+                }
+            }
+        });
+
+        let tls = zero_security::TlsParams::new("zray.test")
+            .with_extra_roots(vec![TEST_CA_PEM.to_vec()]);
+        let client_shape = QuicShape {
+            salamander: Some(sal),
+            ..QuicShape::default()
+        };
+        let tcp_dst = Destination::tcp(zero_core::Address::domain("example.com"), 443);
+        let mut stream = connect(&[addr], &tls, "hy2-pass", &client_shape, &tcp_dst)
+            .await
+            .expect("matching salamander password connects");
+        stream.write_all(b"sal-tcp-ok").await.unwrap();
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"sal-tcp-re");
+
+        let udp_dst = Destination::udp(zero_core::Address::domain("dns.example"), 53);
+        let (_src, udp_reply) =
+            exchange_udp(&[addr], &tls, "hy2-pass", &client_shape, &udp_dst, b"sal-udp")
+                .await
+                .unwrap();
+        assert_eq!(&udp_reply, b"udp-ack");
+
+        // Wrong Salamander password must fail to connect.
+        let wrong_shape = QuicShape {
+            salamander: Some(crate::salamander::Salamander::new("wrong-obfs-pw").unwrap()),
+            ..QuicShape::default()
+        };
+        assert!(
+            timeout(
+                Duration::from_secs(6),
+                connect(&[addr], &tls, "hy2-pass", &wrong_shape, &tcp_dst),
+            )
+            .await
+            .is_ok_and(|res| res.is_err()),
+            "wrong salamander password must not connect"
+        );
+
+        let _ = timeout(Duration::from_secs(3), srv).await;
+        crate::quic_pool::close_all_to(addr);
     }
 }

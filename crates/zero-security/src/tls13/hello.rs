@@ -82,14 +82,8 @@ pub const SIGNATURE_ALGORITHMS: [u16; 8] = [
 /// `EphemeralSecret::diffie_hellman` consumes the key. The `x25519_dalek`
 /// free function over bytes serves both handshakes.
 pub struct ClientKeypair {
-    /// The standalone X25519 key. REALITY authenticates the tag with this one.
     pub secret: [u8; 32],
     pub public: [u8; 32],
-    /// The X25519 half of the hybrid key share. Chrome generates it
-    /// independently of the standalone share, and a hello that repeats one
-    /// public key in both places is a fingerprint no real client has.
-    pub(crate) hybrid_secret: [u8; 32],
-    pub(crate) hybrid_public: [u8; 32],
     /// Present only when the hello offers X25519MLKEM768. ML-KEM key
     /// generation is by far the most expensive step of building a hello, so
     /// a classic-only hello does not pay for a key it never sends.
@@ -99,7 +93,6 @@ pub struct ClientKeypair {
 impl Drop for ClientKeypair {
     fn drop(&mut self) {
         self.secret.zeroize();
-        self.hybrid_secret.zeroize();
     }
 }
 
@@ -107,15 +100,10 @@ fn generate_keypair(hybrid_kem: bool) -> ClientKeypair {
     let mut seed = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut seed);
     let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(seed));
-    let hybrid_secret = rand::random::<[u8; 32]>();
-    let hybrid_public =
-        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(hybrid_secret)).to_bytes();
     let mlkem = hybrid_kem.then(|| MlKem768::generate_keypair().0);
     ClientKeypair {
         secret: seed,
         public: public.to_bytes(),
-        hybrid_secret,
-        hybrid_public,
         mlkem,
     }
 }
@@ -391,8 +379,8 @@ pub fn build(params: &HelloParams) -> (Vec<u8>, ClientKeypair) {
     {
         let algorithms: &[u16] = if chrome && params.chrome_155 {
             &[
-                GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
-                0x0806, 0x0601,
+                GREASE, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805,
+                0x0501, 0x0806, 0x0601,
             ]
         } else {
             &SIGNATURE_ALGORITHMS
@@ -424,10 +412,10 @@ pub fn build(params: &HelloParams) -> (Vec<u8>, ClientKeypair) {
             put_u16(&mut shares, 0x11ec);
             put_u16(
                 &mut shares,
-                (mlkem_public_bytes.len() + keypair.hybrid_public.len()) as u16,
+                (mlkem_public_bytes.len() + keypair.public.len()) as u16,
             );
             shares.extend_from_slice(mlkem_public_bytes);
-            shares.extend_from_slice(&keypair.hybrid_public);
+            shares.extend_from_slice(&keypair.public);
         }
         put_u16(&mut shares, 0x001d);
         put_u16(&mut shares, 32);
@@ -684,10 +672,8 @@ mod tests {
             .find(|(kind, _)| *kind == ext::SIGNATURE_ALGORITHMS)
             .expect("signature_algorithms");
         let ids: Vec<u16> = sigalgs.1[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_be_bytes(*pair))
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         assert_eq!(ids.len(), 12);
         assert_eq!(ids[1], 0x0904, "post-quantum first after GREASE");

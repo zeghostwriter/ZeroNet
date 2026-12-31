@@ -182,7 +182,7 @@ pub fn build_faketls_client_hello(
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
 
-    // Pad total TLS record to 517 bytes (classic FakeTLS size).
+    // Build TLS Handshake record carrying the ClientHello.
     let mut record = Vec::with_capacity(5 + 4 + body.len());
     record.extend_from_slice(&[0x16, 0x03, 0x01]);
     let hs_len = 4 + body.len();
@@ -267,6 +267,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dd.mode_label(), "dd-padded");
+
+        let plain = MtprotoProxy::parse_link(
+            "http://t.me/proxy?server=192.0.2.1&port=443&secret=00112233445566778899aabbccddeeff",
+        )
+        .unwrap();
+        assert_eq!(plain.mode_label(), "plain");
+        assert_eq!(plain.sni(), None);
+    }
+
+    #[test]
+    fn parses_base64_and_rejects_bad_secrets() {
+        use base64::Engine as _;
+        let mut ee = vec![0xee];
+        ee.extend_from_slice(&[0x11; 16]);
+        ee.extend_from_slice(b"example.com");
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&ee);
+        assert_eq!(
+            parse_secret(&b64).unwrap(),
+            MtprotoSecret::FakeTlsEe {
+                secret: [0x11; 16],
+                sni: "example.com".into()
+            }
+        );
+
+        let b64_std = base64::engine::general_purpose::STANDARD.encode([0x22; 16]);
+        assert_eq!(parse_secret(&b64_std).unwrap(), MtprotoSecret::Plain([0x22; 16]));
+
+        assert!(parse_secret("001122").is_err());
+        assert!(parse_secret(&format!("ee{}", "00".repeat(16))).is_err());
+        assert!(parse_secret(&format!("ee{}fffe", "00".repeat(16))).is_err());
+        assert!(parse_secret(&format!("aa{}", "00".repeat(16))).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_links_and_decodes_percent() {
+        assert!(MtprotoProxy::parse_link("tg://other?server=1.2.3.4&port=443&secret=00").is_err());
+        assert!(MtprotoProxy::parse_link("tg://proxy?port=443&secret=00").is_err());
+        assert!(MtprotoProxy::parse_link("tg://proxy?server=1.2.3.4&port=abc&secret=00").is_err());
+        assert!(MtprotoProxy::parse_link("tg://proxy?server=1.2.3.4&port=443").is_err());
+
+        let link = "tg://proxy?server=proxy%2eexample%2ecom&port=443&secret=00112233445566778899aabbccddeeff";
+        assert_eq!(MtprotoProxy::parse_link(link).unwrap().server, "proxy.example.com");
     }
 
     #[test]
@@ -277,5 +319,14 @@ mod tests {
         assert_eq!(hello[0], 0x16);
         assert_eq!(verify_faketls_client_hello(&secret, &hello), Some(ts));
         assert_eq!(verify_faketls_client_hello(&[0x99u8; 16], &hello), None);
+
+        let mut tampered = hello.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_eq!(verify_faketls_client_hello(&secret, &tampered), None);
+        assert_eq!(verify_faketls_client_hello(&secret, &[0x16; 10]), None);
+        assert_eq!(verify_faketls_client_hello(&secret, &[0x17; 64]), None);
+        assert!(build_faketls_client_hello(&secret, "", ts).is_err());
+        assert!(build_faketls_client_hello(&secret, &"a".repeat(254), ts).is_err());
     }
 }

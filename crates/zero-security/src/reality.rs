@@ -304,7 +304,9 @@ where
         params.fingerprint
     };
     hello_params.chrome_155 = crate::utls_profiles::profile_for_fingerprint(shape)
-        .is_some_and(|profile| std::ptr::eq(profile, crate::utls_profiles::chrome_155_profile()));
+        .is_some_and(|profile| {
+            std::ptr::eq(profile, crate::utls_profiles::chrome_155_profile())
+        });
     hello_params.hybrid_kem = compatibility.protocol_generation.offers_hybrid_kem();
     if let Some(version) = params.hello_version {
         hello_params.legacy_version = version;

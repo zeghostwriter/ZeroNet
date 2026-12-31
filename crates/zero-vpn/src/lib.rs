@@ -15,6 +15,7 @@
 //!   explicit act; an error while removing leaves the block in place.
 
 pub mod autostart;
+pub mod engines;
 pub mod error;
 pub mod firewall;
 pub mod leak;

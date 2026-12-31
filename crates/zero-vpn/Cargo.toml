@@ -9,6 +9,7 @@ name = "zero_vpn"
 path = "src/lib.rs"
 
 [dependencies]
+zero-engines = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 argon2 = "0.5"

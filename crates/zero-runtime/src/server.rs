@@ -50,6 +50,8 @@ pub struct Stats {
     pub tun: AtomicU8,
     /// Who is connected, as counts only ([`crate::usage`]).
     pub usage: Arc<crate::usage::UsageTracker>,
+    /// Per-account bytes and sessions, by `email` ([`crate::accounts`]).
+    pub accounts: Arc<crate::accounts::Accounts>,
 }
 
 /// [`Stats::tun`]: this runtime has no TUN device.
@@ -80,6 +82,19 @@ impl Stats {
 
     pub fn cdn_condition(&self) -> crate::cdn_check::CdnCondition {
         crate::cdn_check::CdnCondition::from_u8(self.cdn.load(Ordering::Relaxed))
+    }
+
+    /// The server's live events ([`crate::events`]).
+    pub fn events(&self) -> &crate::events::Events {
+        self.accounts.events()
+    }
+
+    /// Tell event subscribers that a session on `inbound` failed.
+    pub fn report_failure(&self, inbound: &str, error: &str) {
+        self.events().emit(|| crate::events::Event::SessionFailed {
+            inbound: inbound.to_string(),
+            error: error.to_string(),
+        });
     }
 
     /// Accumulate one relay's bytes against its inbound tag and, when the
@@ -117,7 +132,8 @@ impl Stats {
         }
     }
 
-    /// Xray-style `{name, value}` counters, sorted by name for stable output.
+    /// Xray-style `{name, value}` counters, sorted by name for stable output:
+    /// per tag, and per account (`user>>>{email}>>>traffic>>>uplink`).
     /// `reset` zeroes each counter as it is read, matching the semantics of
     /// Xray's `QueryStats reset=true`.
     pub fn traffic_counters(&self, reset: bool) -> Vec<(String, u64)> {
@@ -133,6 +149,15 @@ impl Stats {
             for value in traffic.values_mut() {
                 *value = 0;
             }
+        }
+        drop(traffic);
+        for account in self.accounts.traffic(reset) {
+            let email = &account.email;
+            counters.push((format!("user>>>{email}>>>traffic>>>uplink"), account.uplink));
+            counters.push((
+                format!("user>>>{email}>>>traffic>>>downlink"),
+                account.downlink,
+            ));
         }
         counters.sort_by(|a, b| a.0.cmp(&b.0));
         counters
@@ -332,7 +357,7 @@ struct ServerState {
 /// key and allocates a fresh session cache and ticketer. Doing that per
 /// connection cost CPU on every accept and, worse, made TLS session resumption
 /// impossible, since no two connections ever shared a cache.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct InboundRuntime {
     tls: Option<Result<Arc<rustls::ServerConfig>, String>>,
     reality: Option<zero_security::tls13::server::RealityServerParams>,
@@ -344,6 +369,9 @@ struct InboundRuntime {
     /// or why its setting is unusable. Made once per inbound, because its
     /// 0-RTT tickets must outlive any one connection.
     vless_encryption: Option<Result<Arc<zero_protocol::vless_encryption::Server>, String>>,
+    /// The user table of a multi-user Shadowsocks 2022 inbound, or why its
+    /// keys are unusable. Rebuilt when its accounts change at run time.
+    shadowsocks_users: Option<Result<Arc<zero_protocol::shadowsocks2022::ServerUsers>, String>>,
 }
 
 /// A Tide inbound's server. It outlives any one connection: a session's
@@ -351,6 +379,12 @@ struct InboundRuntime {
 /// opened it has gone.
 struct TideInbound {
     server: Arc<zero_transport::tide::Server>,
+    /// Its users, shared with the server, which checks them at each
+    /// handshake: id to name.
+    users: crate::tide_users::Users,
+    /// The ids that came from the configuration rather than the users file,
+    /// so an account removed from the configuration leaves the table.
+    from_config: StdMutex<HashSet<zero_protocol::tide::UserId>>,
     /// Streams clients open, until the first connection starts the task that
     /// routes them.
     streams: StdMutex<Option<tokio::sync::mpsc::Receiver<zero_transport::tide::Incoming>>>,
@@ -359,6 +393,7 @@ struct TideInbound {
 impl TideInbound {
     fn new(config: &zero_config::TideInboundConfig) -> Arc<Self> {
         let users = crate::tide_users::load(config);
+        let shared = Arc::clone(&users);
         let (server, streams) =
             zero_transport::tide::Server::new(zero_transport::tide::ServerConfig {
                 path: config.path.to_string(),
@@ -374,8 +409,44 @@ impl TideInbound {
             });
         Arc::new(Self {
             server,
+            users: shared,
+            from_config: StdMutex::new(config.users.iter().map(|user| user.id).collect()),
             streams: StdMutex::new(Some(streams)),
         })
+    }
+
+    /// Bring the user table in line with `config`'s users, keeping those the
+    /// users file added.
+    fn sync_users(&self, config: &zero_config::TideInboundConfig) {
+        let mut from_config = self
+            .from_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut users = self
+            .users
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in from_config.iter() {
+            if !config.users.iter().any(|user| user.id == *id) {
+                users.remove(id);
+            }
+        }
+        for user in config.users.iter() {
+            users.insert(user.id, user.name.to_string());
+        }
+        *from_config = config.users.iter().map(|user| user.id).collect();
+    }
+
+    /// The name `user` is metered under: none for a user without one, and
+    /// `Err` for one that is no longer a user (removed while its session
+    /// still had streams to open).
+    fn account_of(&self, user: &zero_protocol::tide::UserId) -> Result<Option<Arc<str>>, ()> {
+        let users = self
+            .users
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let name = users.get(user).ok_or(())?;
+        Ok((!name.is_empty()).then(|| Arc::from(name.as_str())))
     }
 }
 
@@ -427,6 +498,7 @@ impl InboundRuntime {
             zero_config::Transport::Raw => None,
             zero_config::Transport::WebSocket(w)
             | zero_config::Transport::HttpUpgrade(w)
+            | zero_config::Transport::WebTunnel(w)
             | zero_config::Transport::Grpc(w)
             | zero_config::Transport::Xhttp(w) => Some(zero_transport::ws::WsConfig {
                 path: w.path.to_string(),
@@ -455,6 +527,7 @@ impl InboundRuntime {
             reality,
             transport,
             vless_encryption,
+            shadowsocks_users: shadowsocks_users(&inbound.protocol),
             tide: match &inbound.protocol {
                 InboundProtocol::Tide(config) => Some(TideInbound::new(config)),
                 _ => None,
@@ -485,6 +558,154 @@ impl InboundRuntime {
                 .map(outbound::raw_http_header_config),
         }
     }
+}
+
+/// Which named WireGuard peer owns an address, by its `allowedIPs`, for
+/// metering a peer's packets under its `email`.
+struct WireGuardOwners(Vec<(zero_config::routing::ipnet_lite::Cidr, Arc<str>)>);
+
+impl WireGuardOwners {
+    /// The owners among `peers`; empty when no peer has an `email`.
+    fn of(peers: &[zero_config::WireGuardPeer]) -> Self {
+        let mut owned: Vec<_> = peers
+            .iter()
+            .filter_map(|peer| Some((peer, peer.email.clone()?)))
+            .flat_map(|(peer, email)| {
+                peer.allowed_ips
+                    .iter()
+                    .map(move |cidr| (*cidr, Arc::clone(&email)))
+            })
+            .collect();
+        // Longest prefix first, so the most specific owner wins.
+        owned.sort_by_key(|(cidr, _)| std::cmp::Reverse(cidr.prefix));
+        Self(owned)
+    }
+
+    fn owner(&self, ip: std::net::IpAddr) -> Option<&Arc<str>> {
+        self.0
+            .iter()
+            .find(|(cidr, _)| cidr.contains(ip))
+            .map(|(_, email)| email)
+    }
+
+    fn of_source(&self, packet: &[u8]) -> Option<&Arc<str>> {
+        self.owner(packet_address(packet, true)?)
+    }
+
+    fn of_destination(&self, packet: &[u8]) -> Option<&Arc<str>> {
+        self.owner(packet_address(packet, false)?)
+    }
+}
+
+/// What the WireGuard server needs of each of `peers`.
+fn peer_specs(peers: &[zero_config::WireGuardPeer]) -> Vec<zero_protocol::wg_server::PeerSpec> {
+    peers
+        .iter()
+        .map(|peer| zero_protocol::wg_server::PeerSpec {
+            public_key: peer.public_key,
+            preshared_key: peer.preshared_key,
+            allowed: peer
+                .allowed_ips
+                .iter()
+                .map(|cidr| (cidr.addr, cidr.prefix))
+                .collect(),
+            keepalive: peer.keepalive,
+        })
+        .collect()
+}
+
+/// How long a WireGuard peer that sent nothing still counts as connected. A
+/// connected client talks at least every two minutes, when its keys rotate.
+const WIREGUARD_IDLE: Duration = Duration::from_secs(180);
+
+/// The named WireGuard peers seen lately, each held online as a session of
+/// its account ([`crate::accounts::Accounts::open_session`]) while it talks.
+#[derive(Default)]
+struct WireGuardSessions(
+    StdMutex<HashMap<Arc<str>, (crate::accounts::SessionGuard, tokio::time::Instant)>>,
+);
+
+impl WireGuardSessions {
+    /// Whether a packet of `email`'s peer from `from` may pass: it opens or
+    /// refreshes the peer's session, which may have been ended.
+    fn heard_from(
+        &self,
+        accounts: &crate::accounts::Accounts,
+        email: &Arc<str>,
+        tag: &Arc<str>,
+        from: SocketAddr,
+    ) -> bool {
+        let mut sessions = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = tokio::time::Instant::now();
+        let (guard, seen) = sessions
+            .entry(Arc::clone(email))
+            .or_insert_with(|| (accounts.open_session(email, tag, Some(from.ip())), now));
+        *seen = now;
+        !guard.is_ended()
+    }
+
+    /// Whether a packet to `email`'s peer may pass: not once its session was
+    /// ended.
+    fn to_peer(&self, email: &Arc<str>) -> bool {
+        let sessions = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .get(email)
+            .is_none_or(|(guard, _)| !guard.is_ended())
+    }
+
+    /// Forget the peers that have been quiet for [`WIREGUARD_IDLE`].
+    fn sweep(&self) {
+        let mut sessions = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|_, (_, seen)| seen.elapsed() < WIREGUARD_IDLE);
+    }
+}
+
+/// The source (or destination) address of an IPv4 or IPv6 packet.
+fn packet_address(packet: &[u8], source: bool) -> Option<std::net::IpAddr> {
+    match packet.first()? >> 4 {
+        4 => {
+            let at = if source { 12 } else { 16 };
+            let bytes: [u8; 4] = packet.get(at..at + 4)?.try_into().ok()?;
+            Some(std::net::IpAddr::from(bytes))
+        }
+        6 => {
+            let at = if source { 8 } else { 24 };
+            let bytes: [u8; 16] = packet.get(at..at + 16)?.try_into().ok()?;
+            Some(std::net::IpAddr::from(bytes))
+        }
+        _ => None,
+    }
+}
+
+/// The SIP023 user table of a multi-user Shadowsocks 2022 inbound.
+fn shadowsocks_users(
+    protocol: &InboundProtocol,
+) -> Option<Result<Arc<zero_protocol::shadowsocks2022::ServerUsers>, String>> {
+    let InboundProtocol::Shadowsocks(config) = protocol else {
+        return None;
+    };
+    if !config.method.is_2022() || !config.multi_user {
+        return None;
+    }
+    let keys: Vec<&str> = config.users.iter().map(|user| &*user.password).collect();
+    Some(
+        zero_protocol::shadowsocks2022::ServerUsers::new(
+            ss2022_method(config.method),
+            &config.password,
+            &keys,
+        )
+        .map(Arc::new)
+        .map_err(|error| format!("Shadowsocks 2022 users: {error}")),
+    )
 }
 
 /// A Hysteria2 inbound's masquerade, in the form the transport serves.
@@ -707,7 +928,16 @@ pub struct Server {
     /// one. Mirrored here for the same reason the rung is — materialising an
     /// outbound must not take the planner lock on every new session.
     planner_flow_lifetime_ms: AtomicU64,
+    /// The running WireGuard inbounds by tag, for changing their peers.
+    wireguard: StdMutex<HashMap<Arc<str>, RunningWireGuard>>,
     pub stats: Arc<Stats>,
+}
+
+/// What a running WireGuard inbound takes changes through: its list of
+/// peers, and who owns which address for metering.
+struct RunningWireGuard {
+    peers: tokio::sync::mpsc::UnboundedSender<Vec<zero_protocol::wg_server::PeerSpec>>,
+    owners: Arc<arc_swap::ArcSwap<WireGuardOwners>>,
 }
 
 /// A transport's first stream, and for multiplexing transports the channel
@@ -760,8 +990,333 @@ struct AssetStatus {
     at: std::time::SystemTime,
 }
 
+/// The password and name lists without the accounts `named` picks, and how
+/// many those were.
+#[allow(clippy::type_complexity)]
+fn remove_passwords(
+    passwords: &[Box<str>],
+    emails: &[Option<Arc<str>>],
+    named: impl Fn(Option<&Arc<str>>) -> bool,
+) -> (Box<[Box<str>]>, Box<[Option<Arc<str>>]>, usize) {
+    let (kept, names): (Vec<_>, Vec<_>) = passwords
+        .iter()
+        .cloned()
+        .zip(emails.iter().cloned().chain(std::iter::repeat(None)))
+        .filter(|(_, email)| !named(email.as_ref()))
+        .unzip();
+    let removed = passwords.len() - kept.len();
+    (kept.into_boxed_slice(), names.into_boxed_slice(), removed)
+}
+
+fn accounts_unsupported(tag: &str) -> String {
+    format!(
+        "inbound {tag:?} does not take accounts at run time; only vless, vmess, trojan, shadowsocks, hysteria2, tuic, anytls, zerov1 and wireguard do"
+    )
+}
+
+/// [`add_account`] for the parallel password and name lists of a Hysteria2 or
+/// AnyTLS inbound: the new lists, and the name of a replaced account whose
+/// password changed.
+#[allow(clippy::type_complexity)]
+fn place_password(
+    passwords: &[Box<str>],
+    emails: &[Option<Arc<str>>],
+    password: &str,
+    email: &Option<Arc<str>>,
+) -> Result<((Box<[Box<str>]>, Option<Arc<str>>), Box<[Option<Arc<str>>]>), String> {
+    let mut accounts: Vec<(Box<str>, Option<Arc<str>>)> = passwords
+        .iter()
+        .cloned()
+        .zip(emails.iter().cloned().chain(std::iter::repeat(None)))
+        .collect();
+    let existing = email
+        .as_ref()
+        .and_then(|name| accounts.iter().position(|(_, e)| e.as_ref() == Some(name)));
+    if accounts
+        .iter()
+        .enumerate()
+        .any(|(index, (other, _))| Some(index) != existing && &**other == password)
+    {
+        return Err(format!(
+            "the credential of {} is already used by another account",
+            email.as_deref().unwrap_or("this account")
+        ));
+    }
+    let replaced = match existing {
+        Some(index) => {
+            let changed = &*accounts[index].0 != password;
+            accounts[index] = (password.into(), email.clone());
+            changed.then(|| email.clone()).flatten()
+        }
+        None => {
+            accounts.push((password.into(), email.clone()));
+            None
+        }
+    };
+    let (passwords, emails): (Vec<_>, Vec<_>) = accounts.into_iter().unzip();
+    Ok((
+        (passwords.into_boxed_slice(), replaced),
+        emails.into_boxed_slice(),
+    ))
+}
+
+/// Put `client` on `protocol`, replacing the account with the same `email`.
+/// Returns that `email` when an account was replaced with a different
+/// credential, whose sessions must then end.
+fn add_account(
+    protocol: &mut InboundProtocol,
+    client: &zero_config::InboundClient,
+) -> Result<Option<Arc<str>>, String> {
+    use zero_config::InboundClient;
+
+    /// Where `new` goes in `list`: over the account with its email, or at
+    /// the end. A credential held by another account is refused.
+    fn place<U: PartialEq>(
+        list: &mut Vec<U>,
+        new: U,
+        email: impl Fn(&U) -> Option<&Arc<str>>,
+        same_credential: impl Fn(&U, &U) -> bool,
+    ) -> Result<Option<Arc<str>>, String> {
+        let name = email(&new).cloned();
+        let existing = name
+            .as_ref()
+            .and_then(|name| list.iter().position(|u| email(u) == Some(name)));
+        if list
+            .iter()
+            .enumerate()
+            .any(|(index, user)| Some(index) != existing && same_credential(user, &new))
+        {
+            return Err(format!(
+                "the credential of {} is already used by another account",
+                name.as_deref().unwrap_or("this account")
+            ));
+        }
+        match existing {
+            Some(index) => {
+                let changed = !same_credential(&list[index], &new);
+                list[index] = new;
+                Ok(changed.then_some(name).flatten())
+            }
+            None => {
+                list.push(new);
+                Ok(None)
+            }
+        }
+    }
+
+    match (protocol, client) {
+        (InboundProtocol::Vless(vless), InboundClient::Vless(user)) => {
+            let mut users = vless.users.to_vec();
+            let replaced = place(
+                &mut users,
+                user.clone(),
+                |u| u.email.as_ref(),
+                |a, b| a.uuid == b.uuid,
+            )?;
+            vless.users = users.into_boxed_slice();
+            Ok(replaced)
+        }
+        (InboundProtocol::Vmess(vmess), InboundClient::Vmess(user)) => {
+            let mut users = vmess.users.to_vec();
+            let replaced = place(
+                &mut users,
+                user.clone(),
+                |u| u.email.as_ref(),
+                |a, b| a.uuid == b.uuid,
+            )?;
+            vmess.users = users.into_boxed_slice();
+            Ok(replaced)
+        }
+        (
+            InboundProtocol::Trojan(trojan),
+            InboundClient::Trojan {
+                password_hash,
+                email,
+            },
+        ) => {
+            let mut users: Vec<([u8; 56], Option<Arc<str>>)> = trojan
+                .password_hashes
+                .iter()
+                .copied()
+                .zip(trojan.emails.iter().cloned())
+                .collect();
+            let replaced = place(
+                &mut users,
+                (*password_hash, email.clone()),
+                |(_, email)| email.as_ref(),
+                |a, b| a.0 == b.0,
+            )?;
+            let (hashes, emails): (Vec<_>, Vec<_>) = users.into_iter().unzip();
+            trojan.password_hashes = hashes.into_boxed_slice();
+            trojan.emails = emails.into_boxed_slice();
+            Ok(replaced)
+        }
+        (InboundProtocol::Shadowsocks(ss), InboundClient::Shadowsocks(user)) => {
+            if !ss.multi_user && !ss.method.is_2022() {
+                return Err(
+                    "a single-password Shadowsocks inbound takes no accounts; give it settings.clients"
+                        .into(),
+                );
+            }
+            if ss.method == zero_config::ShadowsocksMethod::Blake3Chacha20Poly1305 {
+                return Err("2022-blake3-chacha20-poly1305 has no multi-user form".into());
+            }
+            let mut users = ss.users.to_vec();
+            let replaced = place(&mut users, user.clone(), |u| u.email.as_ref(), |a, b| {
+                a.password == b.password
+            })?;
+            ss.users = users.into_boxed_slice();
+            // A 2022 inbound given its first account serves accounts from now
+            // on; its key becomes the identity key they all send.
+            ss.multi_user = true;
+            Ok(replaced)
+        }
+        (InboundProtocol::Hysteria2(hy), InboundClient::Password { password, email }) => {
+            let (passwords, emails) =
+                place_password(&hy.passwords, &hy.emails, password, email)?;
+            (hy.passwords, hy.emails) = (passwords.0, emails);
+            Ok(passwords.1)
+        }
+        (InboundProtocol::AnyTls(any), InboundClient::Password { password, email }) => {
+            let (passwords, emails) =
+                place_password(&any.passwords, &any.emails, password, email)?;
+            (any.passwords, any.emails) = (passwords.0, emails);
+            Ok(passwords.1)
+        }
+        (InboundProtocol::Tuic(tuic), InboundClient::Tuic(user)) => {
+            let mut users = tuic.users.to_vec();
+            let replaced = place(&mut users, user.clone(), |u| u.email.as_ref(), |a, b| {
+                a.uuid == b.uuid
+            })?;
+            // A changed password under the same uuid is a changed credential.
+            let replaced = replaced.or_else(|| {
+                let email = user.email.as_ref()?;
+                tuic.users
+                    .iter()
+                    .find(|old| old.email.as_ref() == Some(email))
+                    .filter(|old| old.password != user.password)
+                    .map(|_| Arc::clone(email))
+            });
+            tuic.users = users.into_boxed_slice();
+            Ok(replaced)
+        }
+        (InboundProtocol::Tide(tide), InboundClient::Tide { id, name }) => {
+            // A Tide user's name is a plain string, not an optional one, so
+            // `place` does not fit it; the rules are the same.
+            if tide
+                .users
+                .iter()
+                .any(|user| user.id == *id && *user.name != **name)
+            {
+                return Err(format!(
+                    "the credential of {name} is already used by another account"
+                ));
+            }
+            let mut users = tide.users.to_vec();
+            let replaced = match users.iter().position(|user| *user.name == **name) {
+                Some(index) => {
+                    let changed = users[index].id != *id;
+                    users[index].id = *id;
+                    changed.then(|| Arc::clone(name))
+                }
+                None => {
+                    users.push(zero_config::TideUser {
+                        id: *id,
+                        name: Box::from(&**name),
+                    });
+                    None
+                }
+            };
+            tide.users = users.into_boxed_slice();
+            Ok(replaced)
+        }
+        (InboundProtocol::WireGuard(wireguard), InboundClient::WireGuard(peer)) => {
+            let mut peers = wireguard.peers.to_vec();
+            let replaced = place(
+                &mut peers,
+                peer.clone(),
+                |p| p.email.as_ref(),
+                |a, b| a.public_key == b.public_key,
+            )?;
+            wireguard.peers = peers.into_boxed_slice();
+            Ok(replaced)
+        }
+        (
+            InboundProtocol::Vless(_)
+            | InboundProtocol::Vmess(_)
+            | InboundProtocol::Trojan(_)
+            | InboundProtocol::Shadowsocks(_)
+            | InboundProtocol::Hysteria2(_)
+            | InboundProtocol::AnyTls(_)
+            | InboundProtocol::Tuic(_)
+            | InboundProtocol::Tide(_)
+            | InboundProtocol::WireGuard(_),
+            _,
+        ) => {
+            Err("the account is for a different protocol than the inbound".into())
+        }
+        _ => Err(
+            "this inbound does not take accounts at run time; only vless, vmess, trojan, shadowsocks, hysteria2, tuic, anytls, zerov1 and wireguard do"
+                .into(),
+        ),
+    }
+}
+
+/// Every `(inbound tag, email)` pair that `config` meters.
+pub(crate) fn metered_accounts(config: &RuntimeConfig) -> HashSet<(Arc<str>, Arc<str>)> {
+    let mut accounts = HashSet::new();
+    for inbound in config.inbounds.iter() {
+        let emails: Vec<&Arc<str>> = match &inbound.protocol {
+            InboundProtocol::Vless(vless) => vless
+                .users
+                .iter()
+                .filter_map(|u| u.email.as_ref())
+                .collect(),
+            InboundProtocol::Vmess(vmess) => vmess
+                .users
+                .iter()
+                .filter_map(|u| u.email.as_ref())
+                .collect(),
+            InboundProtocol::Trojan(trojan) => trojan.emails.iter().flatten().collect(),
+            InboundProtocol::Shadowsocks(ss) => ss
+                .users
+                .iter()
+                .filter_map(|u| u.email.as_ref())
+                .chain(ss.email.as_ref())
+                .collect(),
+            InboundProtocol::Hysteria2(hy) => hy.emails.iter().flatten().collect(),
+            InboundProtocol::AnyTls(any) => any.emails.iter().flatten().collect(),
+            InboundProtocol::Tuic(tuic) => {
+                tuic.users.iter().filter_map(|u| u.email.as_ref()).collect()
+            }
+            InboundProtocol::WireGuard(wireguard) => wireguard
+                .peers
+                .iter()
+                .filter_map(|p| p.email.as_ref())
+                .collect(),
+            InboundProtocol::Tide(tide) => {
+                for user in tide.users.iter().filter(|user| !user.name.is_empty()) {
+                    accounts.insert((Arc::clone(&inbound.tag), Arc::from(&*user.name)));
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        for email in emails {
+            accounts.insert((Arc::clone(&inbound.tag), Arc::clone(email)));
+        }
+    }
+    accounts
+}
+
 impl Server {
     pub fn new(cfg: ServerConfig) -> Self {
+        Self::with_stats(cfg, Arc::new(Stats::default()))
+    }
+
+    /// A server that carries on `stats` (the figures, accounts, speed limits
+    /// and event subscribers) of the one it replaces ([`crate::host`]).
+    pub fn with_stats(cfg: ServerConfig, stats: Arc<Stats>) -> Self {
         let geodata = Arc::new(arc_swap::ArcSwap::from_pointee(Self::initial_geodata(
             &cfg.config,
         )));
@@ -789,7 +1344,8 @@ impl Server {
             warm: Arc::default(),
             portals: StdMutex::new(HashMap::new()),
             planner_flow_lifetime_ms: AtomicU64::new(0),
-            stats: Arc::new(Stats::default()),
+            wireguard: StdMutex::new(HashMap::new()),
+            stats,
         }
     }
 
@@ -964,7 +1520,20 @@ impl Server {
             next.resolver = Arc::new(adopted.without_fake());
             next.client_resolver = Arc::new(adopted);
         }
+        let accounts = metered_accounts(&next.config);
         self.state.store(Arc::new(next));
+        // An account the new configuration no longer lists on an inbound has
+        // no business keeping the sessions it opened there.
+        let ended = self.stats.accounts.end_where(|email, inbound| {
+            !accounts.contains(&(Arc::<str>::from(inbound), Arc::<str>::from(email)))
+        });
+        if ended > 0 {
+            info!(ended, "reload ended the sessions of removed accounts");
+        }
+        self.stats.events().emit(|| crate::events::Event::Reloaded {
+            generation: generation.0,
+            ended,
+        });
         // Wake the idle background tasks now that the new state is visible.
         // The store above happens first on purpose: a task woken here re-reads
         // `config()` and must see the generation that triggered the wake, not
@@ -987,6 +1556,231 @@ impl Server {
     /// `rcu` rather than load-then-store: a reload landing in between must
     /// not be overwritten by a router compiled for the configuration it
     /// replaced.
+    /// Add accounts to the inbound tagged `tag` of the running server.
+    ///
+    /// Unlike [`Server::reload`], nothing else is rebuilt: routing, the DNS
+    /// caches, the TLS session caches and every open session are left as they
+    /// are, and the next handshake on the inbound sees the new list. An
+    /// account whose `email` is already on the inbound is replaced; if its
+    /// credential changed, its open sessions there are ended, since they were
+    /// opened with a credential that no longer exists. A credential another
+    /// account already holds is refused: the handshake could not tell the two
+    /// apart.
+    pub fn add_accounts(
+        &self,
+        tag: &str,
+        clients: &[zero_config::InboundClient],
+    ) -> Result<(), String> {
+        let replaced = self.edit_inbound_accounts(tag, |protocol| {
+            let mut replaced = Vec::new();
+            for client in clients {
+                if let Some(email) = add_account(protocol, client)? {
+                    replaced.push(email);
+                }
+            }
+            Ok(replaced)
+        })?;
+        self.sync_running_accounts(tag);
+        if !replaced.is_empty() {
+            self.stats.accounts.end_where(|email, inbound| {
+                inbound == tag && replaced.iter().any(|r| &**r == email)
+            });
+        }
+        self.stats
+            .events()
+            .emit(|| crate::events::Event::AccountsAdded {
+                inbound: tag.to_string(),
+                emails: clients
+                    .iter()
+                    .filter_map(|client| client.email().map(|email| email.to_string()))
+                    .collect(),
+            });
+        Ok(())
+    }
+
+    /// Remove the accounts named `emails` from the inbound tagged `tag` of the
+    /// running server, without a reload (see [`Server::add_accounts`]), and
+    /// end their open sessions there. Returns how many accounts were removed;
+    /// a name that is not on the inbound is not an error.
+    pub fn remove_accounts(&self, tag: &str, emails: &[&str]) -> Result<usize, String> {
+        let removed = self.edit_inbound_accounts(tag, |protocol| {
+            let named = |email: Option<&Arc<str>>| email.is_some_and(|e| emails.contains(&&**e));
+            Ok(match protocol {
+                InboundProtocol::Vless(vless) => {
+                    let mut users = vless.users.to_vec();
+                    let before = users.len();
+                    users.retain(|user| !named(user.email.as_ref()));
+                    vless.users = users.into_boxed_slice();
+                    before - vless.users.len()
+                }
+                InboundProtocol::Vmess(vmess) => {
+                    let mut users = vmess.users.to_vec();
+                    let before = users.len();
+                    users.retain(|user| !named(user.email.as_ref()));
+                    vmess.users = users.into_boxed_slice();
+                    before - vmess.users.len()
+                }
+                InboundProtocol::Trojan(trojan) => {
+                    let (hashes, kept): (Vec<_>, Vec<_>) = trojan
+                        .password_hashes
+                        .iter()
+                        .zip(trojan.emails.iter())
+                        .filter(|(_, email)| !named(email.as_ref()))
+                        .map(|(hash, email)| (*hash, email.clone()))
+                        .unzip();
+                    let removed = trojan.password_hashes.len() - hashes.len();
+                    trojan.password_hashes = hashes.into_boxed_slice();
+                    trojan.emails = kept.into_boxed_slice();
+                    removed
+                }
+                InboundProtocol::Shadowsocks(ss) => {
+                    let mut users = ss.users.to_vec();
+                    let before = users.len();
+                    users.retain(|user| !named(user.email.as_ref()));
+                    ss.users = users.into_boxed_slice();
+                    before - ss.users.len()
+                }
+                InboundProtocol::Tuic(tuic) => {
+                    let mut users = tuic.users.to_vec();
+                    let before = users.len();
+                    users.retain(|user| !named(user.email.as_ref()));
+                    tuic.users = users.into_boxed_slice();
+                    before - tuic.users.len()
+                }
+                InboundProtocol::Hysteria2(hy) => {
+                    let removed;
+                    (hy.passwords, hy.emails, removed) =
+                        remove_passwords(&hy.passwords, &hy.emails, named);
+                    removed
+                }
+                InboundProtocol::AnyTls(any) => {
+                    let removed;
+                    (any.passwords, any.emails, removed) =
+                        remove_passwords(&any.passwords, &any.emails, named);
+                    removed
+                }
+                InboundProtocol::Tide(tide) => {
+                    let mut users = tide.users.to_vec();
+                    let before = users.len();
+                    users.retain(|user| !emails.contains(&&*user.name));
+                    tide.users = users.into_boxed_slice();
+                    before - tide.users.len()
+                }
+                InboundProtocol::WireGuard(wireguard) => {
+                    let mut peers = wireguard.peers.to_vec();
+                    let before = peers.len();
+                    peers.retain(|peer| !named(peer.email.as_ref()));
+                    wireguard.peers = peers.into_boxed_slice();
+                    before - wireguard.peers.len()
+                }
+                _ => return Err(accounts_unsupported(tag)),
+            })
+        })?;
+        self.sync_running_accounts(tag);
+        self.stats
+            .accounts
+            .end_where(|email, inbound| inbound == tag && emails.contains(&email));
+        self.stats
+            .events()
+            .emit(|| crate::events::Event::AccountsRemoved {
+                inbound: tag.to_string(),
+                emails: emails.iter().map(|email| email.to_string()).collect(),
+            });
+        Ok(removed)
+    }
+
+    /// Hand the accounts of the inbound tagged `tag`, as the current state
+    /// has them, to the parts of it that run apart from the state: a Tide
+    /// server's user table and a WireGuard server's peers. Every other
+    /// protocol reads its accounts from the state at each handshake.
+    fn sync_running_accounts(&self, tag: &str) {
+        let state = self.state.load();
+        let Some((index, inbound)) = state
+            .config
+            .inbounds
+            .iter()
+            .enumerate()
+            .find(|(_, inbound)| &*inbound.tag == tag)
+        else {
+            return;
+        };
+        match &inbound.protocol {
+            InboundProtocol::Tide(tide) => {
+                if let Some(running) = state.inbounds.get(index).and_then(|c| c.tide.as_ref()) {
+                    running.sync_users(tide);
+                }
+            }
+            InboundProtocol::WireGuard(wireguard) => {
+                let running = self
+                    .wireguard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(running) = running.get(tag) {
+                    running
+                        .owners
+                        .store(Arc::new(WireGuardOwners::of(&wireguard.peers)));
+                    let _ = running.peers.send(peer_specs(&wireguard.peers));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply `edit` to the protocol settings of the inbound tagged `tag` and
+    /// install the result, keeping everything else of the current state. Runs
+    /// as a read-copy-update, so an edit racing a reload or another edit is
+    /// redone on whichever state won rather than overwriting it.
+    fn edit_inbound_accounts<T>(
+        &self,
+        tag: &str,
+        mut edit: impl FnMut(&mut InboundProtocol) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut outcome = None;
+        self.state.rcu(|current| {
+            let mut config = (*current.config).clone();
+            let mut inbounds = std::mem::take(&mut config.inbounds).into_vec();
+            let index = inbounds.iter().position(|inbound| &*inbound.tag == tag);
+            let edited = match index {
+                Some(index) => edit(&mut inbounds[index].protocol),
+                None => Err(format!("there is no inbound tagged {tag:?}")),
+            };
+            // What is compiled from the accounts (a Shadowsocks 2022 user
+            // table) is rebuilt for the edited inbound; nothing else is.
+            let compiled = match (&edited, index) {
+                (Ok(_), Some(index)) => {
+                    let users = shadowsocks_users(&inbounds[index].protocol);
+                    if users.is_some() || current.inbounds[index].shadowsocks_users.is_some() {
+                        let mut compiled = current.inbounds.to_vec();
+                        compiled[index].shadowsocks_users = users;
+                        Arc::from(compiled)
+                    } else {
+                        Arc::clone(&current.inbounds)
+                    }
+                }
+                _ => Arc::clone(&current.inbounds),
+            };
+            config.inbounds = inbounds.into_boxed_slice();
+            match edited.and_then(|value| config.validate().map(|()| value)) {
+                Ok(value) => {
+                    outcome = Some(Ok(value));
+                    Arc::new(ServerState {
+                        config: Arc::new(config),
+                        router: Arc::clone(&current.router),
+                        client_resolver: Arc::clone(&current.client_resolver),
+                        resolver: Arc::clone(&current.resolver),
+                        generation: current.generation,
+                        inbounds: compiled,
+                    })
+                }
+                Err(error) => {
+                    outcome = Some(Err(error));
+                    Arc::clone(current)
+                }
+            }
+        });
+        outcome.expect("rcu runs its closure at least once")
+    }
+
     fn rebuild_router_for_new_geodata(&self) {
         let geodata = self.geodata.load_full();
         self.state.rcu(|current| ServerState {
@@ -1121,13 +1915,48 @@ impl Server {
                         "Hysteria2 inbound requires certificate TLS",
                     ));
                 };
-                let endpoint = zero_transport::xhttp::h3_server_endpoint_obfuscated(
-                    addr,
-                    &tls.certificate,
-                    &tls.private_key,
-                    hysteria.obfs_password.as_deref(),
-                )
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+                let endpoint = if let Some(obfs) = hysteria.obfs_password.as_deref() {
+                    let tls_cfg = zero_security::server::server_config(
+                        &tls.certificate,
+                        &tls.private_key,
+                        &[Box::<str>::from("h3")],
+                    )
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?;
+                    let crypto =
+                        h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from((*tls_cfg).clone())
+                            .map_err(|error| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!("Hysteria2 server TLS configuration: {error}"),
+                                )
+                            })?;
+                    let mut server_config =
+                        h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(crypto));
+                    let mut transport = h3_quinn::quinn::TransportConfig::default();
+                    transport.max_concurrent_bidi_streams(1024u32.into());
+                    server_config.transport_config(Arc::new(transport));
+                    let salamander = zero_transport::salamander::Salamander::new(obfs)
+                        .map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                        })?;
+                    zero_transport::hysteria2::bind_server_endpoint(
+                        addr,
+                        server_config,
+                        Some(&salamander),
+                    )?
+                } else {
+                    zero_transport::xhttp::h3_server_endpoint_obfuscated(
+                        addr,
+                        &tls.certificate,
+                        &tls.private_key,
+                        None,
+                    )
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?
+                };
                 info!(tag = %inbound.tag, %addr, protocol = inbound.protocol.kind(), "listening");
                 let me = Arc::clone(&self);
                 let id = InboundId(idx as u32);
@@ -1191,6 +2020,7 @@ impl Server {
                 let target = inbound.dokodemo_destination(None);
                 let follow = dokodemo_follow(inbound);
                 transparent = follow == zero_config::Tproxy::Tproxy;
+                let reply_mark = inbound.sockopt.mark;
                 let id = InboundId(idx as u32);
                 if *udp {
                     let tag = inbound.tag.clone();
@@ -1199,7 +2029,7 @@ impl Server {
                         info!(tag = %inbound.tag, %addr, protocol = "dokodemo (tproxy udp)", "listening");
                         let me = Arc::clone(&self);
                         handles_vec.push(tokio::spawn(async move {
-                            me.serve_tproxy_udp(socket, id, tag).await;
+                            me.serve_tproxy_udp(socket, id, tag, reply_mark).await;
                         }));
                     } else if let Some(target) = target.clone() {
                         let socket = UdpSocket::bind(addr).await?;
@@ -1736,7 +2566,9 @@ impl Server {
                     .await
                     .map(|(first, more)| (first, Some(more)))
                     .map_err(|error| format!("gRPC upgrade: {error}")),
-                zero_config::Transport::Raw | zero_config::Transport::Xhttp(_) => {
+                zero_config::Transport::Raw
+                | zero_config::Transport::Xhttp(_)
+                | zero_config::Transport::WebTunnel(_) => {
                     unreachable!("handled above")
                 }
             }
@@ -1917,6 +2749,9 @@ impl Server {
                 acceptor = acceptor.with_masquerade(masquerade);
             }
         }
+        // Rebuilt only when the configuration changes, not per stream.
+        #[allow(clippy::type_complexity)]
+        let mut passwords: Option<(Arc<RuntimeConfig>, Arc<[Box<str>]>)> = None;
         loop {
             let state = self.state.load_full();
             let Some(inbound) = state.config.inbounds.get(id.0 as usize) else {
@@ -1925,7 +2760,14 @@ impl Server {
             let InboundProtocol::Hysteria2(config) = &inbound.protocol else {
                 return;
             };
-            let accepted = match acceptor.accept(&config.passwords).await {
+            if !passwords
+                .as_ref()
+                .is_some_and(|(seen, _)| Arc::ptr_eq(seen, &state.config))
+            {
+                passwords = Some((Arc::clone(&state.config), config.passwords.clone().into()));
+            }
+            let current = &passwords.as_ref().expect("set above").1;
+            let accepted = match acceptor.accept(current).await {
                 Ok(Some(value)) => value,
                 Ok(None) => return,
                 Err(error) => {
@@ -1942,17 +2784,27 @@ impl Server {
                         stream,
                         destination,
                         peer,
+                        password,
                     } => {
                         me.stats.accepted.fetch_add(1, Ordering::Relaxed);
                         // Accepted here means the QUIC layer already
                         // authenticated the client, so it counts as a user.
                         let _usage = me.stats.usage.open(&tag, peer.ip());
-                        if let Err(error) = Arc::clone(&me)
-                            .handle_hysteria2(stream, peer, id, tag, destination)
-                            .await
-                        {
+                        let failed_tag = Arc::clone(&tag);
+                        let result = match me.password_account(id, &password) {
+                            Ok(email) => {
+                                let stream =
+                                    me.meter_account(email.as_ref(), &tag, peer, stream, 0);
+                                Arc::clone(&me)
+                                    .handle_hysteria2(stream, peer, id, tag, destination, email)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
                             me.stats.failed.fetch_add(1, Ordering::Relaxed);
                             debug!(%error, "Hysteria2 session failed");
+                            me.stats.report_failure(&failed_tag, &error);
                         }
                     }
                     zero_transport::hysteria2::Accepted::Udp {
@@ -1962,28 +2814,37 @@ impl Server {
                         destination,
                         payload,
                         peer,
+                        password,
                     } => {
                         me.stats.accepted.fetch_add(1, Ordering::Relaxed);
                         // Accepted here means the QUIC layer already
                         // authenticated the client, so it counts as a user.
                         let _usage = me.stats.usage.open(&tag, peer.ip());
-                        if let Err(error) = Arc::clone(&me)
-                            .handle_hysteria2_udp(
-                                Hysteria2UdpSession {
-                                    connection,
-                                    session_id,
-                                    packet_id,
-                                    peer,
-                                    destination,
-                                    payload,
-                                },
-                                id,
-                                tag,
-                            )
-                            .await
-                        {
+                        let failed_tag = Arc::clone(&tag);
+                        let result = match me.password_account(id, &password) {
+                            Ok(email) => {
+                                Arc::clone(&me)
+                                    .handle_hysteria2_udp(
+                                        Hysteria2UdpSession {
+                                            connection,
+                                            session_id,
+                                            packet_id,
+                                            peer,
+                                            destination,
+                                            payload,
+                                        },
+                                        id,
+                                        tag,
+                                        email,
+                                    )
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
                             me.stats.failed.fetch_add(1, Ordering::Relaxed);
                             debug!(%error, "Hysteria2 UDP session failed");
+                            me.stats.report_failure(&failed_tag, &error);
                         }
                     }
                 }
@@ -1993,6 +2854,9 @@ impl Server {
 
     async fn accept_tuic_loop(self: Arc<Self>, endpoint: h3_quinn::quinn::Endpoint, id: InboundId) {
         let mut acceptor = zero_transport::tuic::Acceptor::new(endpoint);
+        // Rebuilt only when the configuration changes, not per request.
+        #[allow(clippy::type_complexity)]
+        let mut users: Option<(Arc<RuntimeConfig>, Arc<[([u8; 16], Box<str>)]>)> = None;
         loop {
             let state = self.state.load_full();
             let Some(inbound) = state.config.inbounds.get(id.0 as usize) else {
@@ -2001,7 +2865,19 @@ impl Server {
             let InboundProtocol::Tuic(config) = &inbound.protocol else {
                 return;
             };
-            let accepted = match acceptor.accept(&config.uuid, &config.password).await {
+            if !users
+                .as_ref()
+                .is_some_and(|(seen, _)| Arc::ptr_eq(seen, &state.config))
+            {
+                let list: Vec<([u8; 16], Box<str>)> = config
+                    .users
+                    .iter()
+                    .map(|user| (user.uuid, user.password.clone()))
+                    .collect();
+                users = Some((Arc::clone(&state.config), list.into()));
+            }
+            let current = &users.as_ref().expect("set above").1;
+            let accepted = match acceptor.accept(current).await {
                 Ok(Some(value)) => value,
                 Ok(None) => return,
                 Err(error) => {
@@ -2018,17 +2894,27 @@ impl Server {
                         stream,
                         destination,
                         peer,
+                        uuid,
                     } => {
                         me.stats.accepted.fetch_add(1, Ordering::Relaxed);
                         // Accepted here means the QUIC layer already
                         // authenticated the client, so it counts as a user.
                         let _usage = me.stats.usage.open(&tag, peer.ip());
-                        if let Err(error) = Arc::clone(&me)
-                            .handle_hysteria2(stream, peer, id, tag, destination)
-                            .await
-                        {
+                        let failed_tag = Arc::clone(&tag);
+                        let result = match me.tuic_account(id, &uuid) {
+                            Ok(email) => {
+                                let stream =
+                                    me.meter_account(email.as_ref(), &tag, peer, stream, 0);
+                                Arc::clone(&me)
+                                    .handle_hysteria2(stream, peer, id, tag, destination, email)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
                             me.stats.failed.fetch_add(1, Ordering::Relaxed);
                             debug!(%error, "TUIC session failed");
+                            me.stats.report_failure(&failed_tag, &error);
                         }
                     }
                     zero_transport::tuic::Accepted::Udp {
@@ -2038,26 +2924,35 @@ impl Server {
                         destination,
                         payload,
                         peer,
+                        uuid,
                     } => {
                         me.stats.accepted.fetch_add(1, Ordering::Relaxed);
                         // Accepted here means the QUIC layer already
                         // authenticated the client, so it counts as a user.
                         let _usage = me.stats.usage.open(&tag, peer.ip());
-                        if let Err(error) = Arc::clone(&me)
-                            .handle_tuic_udp(
-                                connection,
-                                association,
-                                packet,
-                                peer,
-                                destination,
-                                payload,
-                                id,
-                                tag,
-                            )
-                            .await
-                        {
+                        let failed_tag = Arc::clone(&tag);
+                        let result = match me.tuic_account(id, &uuid) {
+                            Ok(email) => {
+                                Arc::clone(&me)
+                                    .handle_tuic_udp(
+                                        connection,
+                                        association,
+                                        packet,
+                                        peer,
+                                        destination,
+                                        payload,
+                                        id,
+                                        tag,
+                                        email,
+                                    )
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
                             me.stats.failed.fetch_add(1, Ordering::Relaxed);
                             debug!(%error, "TUIC UDP session failed");
+                            me.stats.report_failure(&failed_tag, &error);
                         }
                     }
                 }
@@ -2067,6 +2962,89 @@ impl Server {
 
     fn config(&self) -> Arc<RuntimeConfig> {
         Arc::clone(&self.state.load_full().config)
+    }
+
+    /// The configuration being served now.
+    pub fn config_snapshot(&self) -> Arc<RuntimeConfig> {
+        self.config()
+    }
+
+    /// The account a QUIC connection of the Hysteria2 inbound `id` logged in
+    /// as with `password`, checked against the current accounts: the
+    /// connection may have outlived its account, and must then open nothing.
+    fn password_account(&self, id: InboundId, password: &str) -> Result<Option<Arc<str>>, String> {
+        let state = self.state.load();
+        let Some(InboundProtocol::Hysteria2(config)) = state
+            .config
+            .inbounds
+            .get(id.0 as usize)
+            .map(|inbound| &inbound.protocol)
+        else {
+            return Err("the Hysteria2 inbound is gone".into());
+        };
+        let index = config
+            .passwords
+            .iter()
+            .position(|candidate| &**candidate == password)
+            .ok_or_else(|| "the Hysteria2 account is no longer authorised".to_string())?;
+        Ok(config.emails.get(index).cloned().flatten())
+    }
+
+    /// [`Server::password_account`] for a TUIC connection's `uuid`.
+    fn tuic_account(&self, id: InboundId, uuid: &[u8; 16]) -> Result<Option<Arc<str>>, String> {
+        let state = self.state.load();
+        let Some(InboundProtocol::Tuic(config)) = state
+            .config
+            .inbounds
+            .get(id.0 as usize)
+            .map(|inbound| &inbound.protocol)
+        else {
+            return Err("the TUIC inbound is gone".into());
+        };
+        config
+            .users
+            .iter()
+            .find(|user| &user.uuid == uuid)
+            .map(|user| user.email.clone())
+            .ok_or_else(|| "the TUIC account is no longer authorised".to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_for_tests(&self) -> Arc<RuntimeConfig> {
+        self.config()
+    }
+
+    /// Read `client`, in the shape of an entry of `settings.clients`, as an
+    /// account for the inbound tagged `tag`, ready for [`Server::add_accounts`].
+    pub fn parse_account(
+        &self,
+        tag: &str,
+        client: &serde_json::Value,
+    ) -> Result<zero_config::InboundClient, String> {
+        let state = self.state.load();
+        let inbound = state
+            .config
+            .inbounds
+            .iter()
+            .find(|inbound| &*inbound.tag == tag)
+            .ok_or_else(|| format!("there is no inbound tagged {tag:?}"))?;
+        match &inbound.protocol {
+            InboundProtocol::Shadowsocks(ss) => {
+                zero_config::parse_shadowsocks_client(ss.method, client)
+            }
+            protocol => zero_config::parse_inbound_client(protocol.kind(), client),
+        }
+    }
+
+    /// The protocol of the inbound tagged `tag` (`"vless"`, …), if there is one.
+    pub fn inbound_kind(&self, tag: &str) -> Option<&'static str> {
+        self.state
+            .load()
+            .config
+            .inbounds
+            .iter()
+            .find(|inbound| &*inbound.tag == tag)
+            .map(|inbound| inbound.protocol.kind())
     }
 
     async fn restore_fake_destination(&self, destination: &Destination) -> Destination {
@@ -2097,6 +3075,36 @@ impl Server {
     /// `local` is the inbound's own address as configured (a wildcard bind
     /// has no single address, so only the port is known then); it is what
     /// `localIP` and `localPort` routing rules are matched against.
+    /// The client stream of an authenticated account, metered for it
+    /// ([`crate::accounts`]); an account with no `email` is passed through.
+    /// `early_payload` is what the handshake already read past the request
+    /// header, which reaches the relay without passing through the meter.
+    /// Whether a datagram of `email` passes its speed limit, counted if so
+    /// (see [`crate::accounts::Accounts::admit`]). One without an account
+    /// always passes.
+    fn admit_datagram(&self, email: Option<&Arc<str>>, uplink: usize, downlink: usize) -> bool {
+        email.is_none_or(|email| self.stats.accounts.admit(email, uplink, downlink))
+    }
+
+    fn meter_account(
+        &self,
+        email: Option<&Arc<str>>,
+        tag: &Arc<str>,
+        peer: SocketAddr,
+        stream: zero_core::BoxStream,
+        early_payload: usize,
+    ) -> zero_core::BoxStream {
+        match email {
+            Some(email) => boxed(
+                self.stats
+                    .accounts
+                    .meter(email, tag, peer.ip(), stream)
+                    .with_early_payload(early_payload),
+            ),
+            None => stream,
+        }
+    }
+
     fn new_context(
         &self,
         id: InboundId,
@@ -2266,11 +3274,16 @@ impl Server {
         let pending = crate::usage::PendingSession::new(&self.stats.usage, &tag, peer.ip());
         // Boxed: the session future is large, and holding it in this frame
         // as well would double the stack a chain of dialers needs in debug builds.
-        crate::usage::scope(
+        let stats = Arc::clone(&self.stats);
+        let result = crate::usage::scope(
             pending,
             Box::pin(self.handle_session(stream, peer, id, session)),
         )
-        .await
+        .await;
+        if let Err(error) = &result {
+            stats.report_failure(&tag, error);
+        }
+        result
     }
 
     async fn handle_session(
@@ -2321,7 +3334,14 @@ impl Server {
                 return self.handle_vmess(stream, peer, id, tag, config).await;
             }
             InboundProtocol::Shadowsocks(config) => {
-                return self.handle_shadowsocks(stream, peer, id, tag, config).await;
+                let users = session
+                    .state
+                    .inbounds
+                    .get(id.0 as usize)
+                    .and_then(|compiled| compiled.shadowsocks_users.clone());
+                return self
+                    .handle_shadowsocks(stream, peer, id, tag, config, users)
+                    .await;
             }
             InboundProtocol::AnyTls(config) => {
                 return self.handle_anytls(stream, peer, id, tag, config).await;
@@ -2835,9 +3855,7 @@ impl Server {
             no_packet_info: true,
             max_packet_size: 65_535,
             mtu: inherited.map_or(config.mtu, |handover| handover.mtu),
-            // The rest of the struct's defaults, so a field added to
-            // `TunConfig` later is picked up here without another edit.
-            ..zero_tun::TunConfig::default()
+            backpressure: cfg!(target_os = "linux"),
         };
         let opened = match inherited {
             // SAFETY: the descriptor came from `inherited::take`, which yields
@@ -3050,21 +4068,54 @@ impl Server {
                 return;
             }
         };
-        let peers = config
-            .peers
-            .iter()
-            .map(|peer| zero_protocol::wg_server::PeerSpec {
-                public_key: peer.public_key,
-                preshared_key: peer.preshared_key,
-                allowed: peer
-                    .allowed_ips
-                    .iter()
-                    .map(|cidr| (cidr.addr, cidr.prefix))
-                    .collect(),
-                keepalive: peer.keepalive,
-            })
-            .collect();
-        let mut link = zero_protocol::wg_server::serve(Arc::new(socket), config.secret_key, peers);
+        let mut link = zero_protocol::wg_server::serve(
+            Arc::new(socket),
+            config.secret_key,
+            peer_specs(&config.peers),
+        );
+        // Peers with an `email` are metered and held to their speed limits by
+        // the addresses they own: a packet from a peer by its source, one to
+        // it by its destination. Its peers and owners change at run time
+        // ([`Server::sync_running_accounts`]).
+        let owners = Arc::new(arc_swap::ArcSwap::from_pointee(WireGuardOwners::of(
+            &config.peers,
+        )));
+        self.wireguard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                tag.clone(),
+                RunningWireGuard {
+                    peers: link.peers.clone(),
+                    owners: Arc::clone(&owners),
+                },
+            );
+        // Accounts edited before this task got here are in the state but not
+        // in `config`, which is the configuration it was started with.
+        self.sync_running_accounts(&tag);
+        let sessions = Arc::new(WireGuardSessions::default());
+        let to_peers = {
+            let (sender, mut queue) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            let (owners, sessions, accounts, upstream) = (
+                Arc::clone(&owners),
+                Arc::clone(&sessions),
+                Arc::clone(&self.stats.accounts),
+                link.to_peers.clone(),
+            );
+            tokio::spawn(async move {
+                while let Some(packet) = queue.recv().await {
+                    if let Some(email) = owners.load().of_destination(&packet) {
+                        if !sessions.to_peer(email) || !accounts.admit(email, 0, packet.len()) {
+                            continue;
+                        }
+                    }
+                    if upstream.send(packet).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            sender
+        };
         let (mut sink, mut stream) = parts.stack.split();
         if let Some(runner) = parts.runner {
             tokio::spawn(async move {
@@ -3074,8 +4125,32 @@ impl Server {
             });
         }
         // Peers to stack.
+        let (from_owners, from_sessions, accounts, from_tag) = (
+            Arc::clone(&owners),
+            Arc::clone(&sessions),
+            Arc::clone(&self.stats.accounts),
+            tag.clone(),
+        );
         tokio::spawn(async move {
-            while let Some(packet) = link.from_peers.recv().await {
+            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                let (packet, from) = tokio::select! {
+                    received = link.from_peers.recv() => match received {
+                        Some(received) => received,
+                        None => return,
+                    },
+                    _ = sweep.tick() => {
+                        from_sessions.sweep();
+                        continue;
+                    }
+                };
+                if let Some(email) = from_owners.load().of_source(&packet) {
+                    if !from_sessions.heard_from(&accounts, email, &from_tag, from)
+                        || !accounts.admit(email, packet.len(), 0)
+                    {
+                        continue;
+                    }
+                }
                 match sink.send(packet).await {
                     Ok(()) => {}
                     // A packet the stack cannot parse is dropped; only a
@@ -3086,10 +4161,10 @@ impl Server {
             }
         });
         // Stack to peers.
-        let to_peers = link.to_peers.clone();
+        let stack_out = to_peers.clone();
         tokio::spawn(async move {
             while let Some(Ok(packet)) = stream.next().await {
-                if to_peers.send(packet).await.is_err() {
+                if stack_out.send(packet).await.is_err() {
                     return;
                 }
             }
@@ -3097,16 +4172,28 @@ impl Server {
         if let Some(udp) = parts.udp {
             let me = Arc::clone(&self);
             let udp_tag = tag.clone();
-            let out: Arc<dyn PacketOut> = Arc::new(link.to_peers.clone());
+            let out: Arc<dyn PacketOut> = Arc::new(to_peers.clone());
             tokio::spawn(async move {
                 me.serve_tun_udp(udp, id, udp_tag, out).await;
             });
         }
         if let Some(tcp) = parts.tcp {
             info!(%tag, peers = config.peers.len(), "WireGuard userspace stack started");
-            self.serve_netstack_tcp(tcp, id, tag).await;
+            Arc::clone(&self)
+                .serve_netstack_tcp(tcp, id, tag.clone())
+                .await;
         }
         link.task.abort();
+        let mut running = self
+            .wireguard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if running
+            .get(&tag)
+            .is_some_and(|entry| entry.peers.same_channel(&link.peers))
+        {
+            running.remove(&tag);
+        }
     }
 
     async fn serve_tun_udp(
@@ -3215,6 +4302,7 @@ impl Server {
         socket: zero_net::transparent::TransparentUdp,
         id: InboundId,
         tag: Arc<str>,
+        reply_mark: Option<u32>,
     ) {
         type Flow = (SocketAddr, SocketAddr);
         let (mut relay, mut replies) =
@@ -3248,7 +4336,7 @@ impl Server {
                         if senders.len() >= 256 {
                             senders.clear();
                         }
-                        match zero_net::transparent::reply_socket(original) {
+                        match zero_net::transparent::reply_socket(original, reply_mark) {
                             Ok(sender) => {
                                 senders.insert(original, sender);
                             }
@@ -3295,25 +4383,22 @@ impl Server {
         let accepted = within_handshake(zero_protocol::vmess::server_handshake(stream, &users))
             .await?
             .map_err(|error| format!("reading VMess request: {error}"))?;
+        let email = config
+            .users
+            .get(accepted.user)
+            .and_then(|user| user.email.clone());
+        let stream = self.meter_account(email.as_ref(), &tag, peer, boxed(accepted.stream), 0);
         if accepted.destination.network != Network::Tcp {
             return self
-                .handle_vmess_udp(accepted.stream, peer, id, tag, accepted.destination)
+                .handle_vmess_udp(stream, peer, id, tag, accepted.destination)
                 .await;
         }
         let mut destination = self.restore_fake_destination(&accepted.destination).await;
         let mut ctx = self.new_context(id, tag, destination.clone(), peer);
-        ctx.user = config
-            .users
-            .get(accepted.user)
-            .and_then(|user| user.email.clone());
+        ctx.user = email;
         let sniffing = self.sniffing_of(id);
         let client = self
-            .sniff_client(
-                &mut ctx,
-                &mut destination,
-                boxed(accepted.stream),
-                &sniffing,
-            )
+            .sniff_client(&mut ctx, &mut destination, stream, &sniffing)
             .await;
         let decision = self.route(&ctx).await;
         let Some((health, remote)) = self
@@ -3422,25 +4507,32 @@ impl Server {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(mut streams) = streams {
-            let server = Arc::clone(&self);
+            let (server, users) = (Arc::clone(&self), Arc::clone(&tide));
             tokio::spawn(async move {
                 // A session spans connections, so a stream has no one peer
                 // address; routing by source does not apply to it.
                 let peer = SocketAddr::from(([0, 0, 0, 0], 0));
-                while let Some((_user, destination, stream)) = streams.recv().await {
+                while let Some((user, destination, stream)) = streams.recv().await {
+                    // Each stream is its user's: metered under its name, and
+                    // refused once the user was removed.
+                    let Ok(email) = users.account_of(&user) else {
+                        continue;
+                    };
                     let (server, tag) = (Arc::clone(&server), tag.clone());
                     if destination.network == Network::Udp {
                         tokio::spawn(async move {
                             let flow = zero_protocol::tide::UdpFlow::new(stream);
-                            if let Err(error) = server.handle_tide_udp(flow, id, tag).await {
+                            if let Err(error) = server.handle_tide_udp(flow, id, tag, email).await {
                                 debug!(%error, "Tide UDP flow ended with an error");
                             }
                         });
                         continue;
                     }
                     tokio::spawn(async move {
+                        let stream =
+                            server.meter_account(email.as_ref(), &tag, peer, boxed(stream), 0);
                         if let Err(error) = server
-                            .handle_hysteria2(boxed(stream), peer, id, tag, destination)
+                            .handle_hysteria2(stream, peer, id, tag, destination, email)
                             .await
                         {
                             debug!(%error, "Tide stream ended with an error");
@@ -3464,16 +4556,25 @@ impl Server {
         flow: zero_protocol::tide::UdpFlow,
         id: InboundId,
         tag: Arc<str>,
+        email: Option<Arc<str>>,
     ) -> Result<(), String> {
         let flow = Arc::new(flow);
         // A session spans connections, so a flow has no one peer address.
         let peer = SocketAddr::from(([0, 0, 0, 0], 0));
+        // The flow is its user's session while it lasts.
+        let session = email
+            .as_ref()
+            .map(|email| self.stats.accounts.open_session(email, &tag, None));
         let (mut udp, mut replies) =
             UdpRelay::<()>::new(Arc::clone(&self), id, tag, 64, self.sniff_policy(id));
         let writer = {
-            let (flow, stats) = (Arc::clone(&flow), Arc::clone(&self.stats));
+            let (flow, server, email) = (Arc::clone(&flow), Arc::clone(&self), email.clone());
             tokio::spawn(async move {
+                let stats = Arc::clone(&server.stats);
                 while let Some(reply) = replies.recv().await {
+                    if !server.admit_datagram(email.as_ref(), 0, reply.payload.len()) {
+                        continue;
+                    }
                     let length = reply.payload.len() as u64;
                     if flow.send(&reply.source, &reply.payload).is_err() {
                         return;
@@ -3486,9 +4587,14 @@ impl Server {
         let _writer = AbortOnDrop(vec![writer]);
         let mut seen = udp.activity();
         loop {
+            if session.as_ref().is_some_and(|session| session.is_ended()) {
+                return Ok(());
+            }
             match timeout(UDP_SESSION_IDLE, flow.recv()).await {
                 Ok(Ok((destination, payload))) => {
-                    udp.dispatch((), peer, destination, payload.to_vec()).await;
+                    if self.admit_datagram(email.as_ref(), payload.len(), 0) {
+                        udp.dispatch((), peer, destination, payload.to_vec()).await;
+                    }
                 }
                 Ok(Err(_)) => return Ok(()),
                 Err(_) => {
@@ -3520,15 +4626,18 @@ impl Server {
                 hash
             })
             .collect();
-        let (stream, announced) =
+        let (stream, announced, user) =
             within_handshake(zero_protocol::anytls::server_handshake(stream, &passwords))
                 .await?
                 .map_err(|error| format!("AnyTLS handshake: {error}"))?;
+        let email = config.emails.get(user).cloned().flatten();
+        let stream = self.meter_account(email.as_ref(), &tag, peer, boxed(stream), 0);
         let mut destination = self.restore_fake_destination(&announced).await;
         let mut ctx = self.new_context(id, tag, destination.clone(), peer);
+        ctx.user = email;
         let sniffing = self.sniffing_of(id);
         let client = self
-            .sniff_client(&mut ctx, &mut destination, boxed(stream), &sniffing)
+            .sniff_client(&mut ctx, &mut destination, stream, &sniffing)
             .await;
         let decision = self.route(&ctx).await;
         let Some((health, remote)) = self
@@ -3571,9 +4680,11 @@ impl Server {
         id: InboundId,
         tag: Arc<str>,
         destination: Destination,
+        email: Option<Arc<str>>,
     ) -> Result<(), String> {
         let mut destination = self.restore_fake_destination(&destination).await;
         let mut ctx = self.new_context(id, tag, destination.clone(), peer);
+        ctx.user = email;
         let sniffing = self.sniffing_of(id);
         let client = self
             .sniff_client(&mut ctx, &mut destination, boxed(stream), &sniffing)
@@ -3617,6 +4728,7 @@ impl Server {
         session: Hysteria2UdpSession,
         id: InboundId,
         tag: Arc<str>,
+        email: Option<Arc<str>>,
     ) -> Result<(), String> {
         let Hysteria2UdpSession {
             connection,
@@ -3631,7 +4743,11 @@ impl Server {
             destination: destination.clone(),
             payload,
         };
-        let ctx = self.new_context(id, tag, destination.clone(), peer);
+        if !self.admit_datagram(email.as_ref(), datagram.payload.len(), 0) {
+            return Ok(());
+        }
+        let mut ctx = self.new_context(id, tag, destination.clone(), peer);
+        ctx.user = email.clone();
         let decision = self.route(&ctx).await;
         let resolver = match &decision {
             Decision::DirectVia { resolver } => Arc::new(self.resolver().for_tag(resolver)),
@@ -3659,6 +4775,9 @@ impl Server {
         } else {
             self.direct_udp(&resolver, &datagram, None).await?
         };
+        if !self.admit_datagram(email.as_ref(), 0, response.len()) {
+            return Ok(());
+        }
         let frame = zero_transport::hysteria2::encode_udp_datagram(
             session_id,
             packet_id,
@@ -3686,16 +4805,24 @@ impl Server {
         packet: u16,
         peer: SocketAddr,
         destination: Destination,
-        payload: Vec<u8>,
+        payload: bytes::Bytes,
         id: InboundId,
         tag: Arc<str>,
+        email: Option<Arc<str>>,
     ) -> Result<(), String> {
         let destination = self.restore_fake_destination(&destination).await;
+        // The SOCKS datagram still owns a `Vec`, so this is the one place the
+        // TUIC payload gets copied; the direct path then sends that buffer
+        // untouched.
         let datagram = socks::UdpDatagram {
             destination: destination.clone(),
-            payload,
+            payload: payload.to_vec(),
         };
-        let ctx = self.new_context(id, tag, destination.clone(), peer);
+        if !self.admit_datagram(email.as_ref(), datagram.payload.len(), 0) {
+            return Ok(());
+        }
+        let mut ctx = self.new_context(id, tag, destination.clone(), peer);
+        ctx.user = email.clone();
         let decision = self.route(&ctx).await;
         let resolver = match &decision {
             Decision::DirectVia { resolver } => Arc::new(self.resolver().for_tag(resolver)),
@@ -3722,6 +4849,9 @@ impl Server {
         } else {
             self.direct_udp(&resolver, &datagram, None).await?
         };
+        if !self.admit_datagram(email.as_ref(), 0, response.len()) {
+            return Ok(());
+        }
         let max_datagram = connection
             .max_datagram_size()
             .ok_or_else(|| "TUIC peer does not support QUIC datagrams".to_string())?;
@@ -3757,7 +4887,7 @@ impl Server {
 
     async fn handle_vmess_udp(
         self: Arc<Self>,
-        mut stream: zero_protocol::vmess::Stream<zero_core::BoxStream>,
+        mut stream: zero_core::BoxStream,
         peer: SocketAddr,
         id: InboundId,
         tag: Arc<str>,
@@ -3821,7 +4951,7 @@ impl Server {
 
     async fn relay_vmess_udp_direct(
         &self,
-        stream: &mut zero_protocol::vmess::Stream<zero_core::BoxStream>,
+        stream: &mut zero_core::BoxStream,
         destination: &Destination,
     ) -> Result<(), String> {
         let addrs = self
@@ -3915,6 +5045,9 @@ impl Server {
         if request_is_vision != user_is_vision {
             return Err("VLESS Vision flow does not match the authorised user".into());
         }
+        // Every path below (TCP, UDP, Mux, reverse) carries this account.
+        let early = buffered.len().saturating_sub(consumed);
+        let stream = self.meter_account(user.email.as_ref(), &tag, peer, stream, early);
 
         if request.mux {
             if user_is_vision {
@@ -4270,7 +5403,16 @@ impl Server {
                     | OutboundProtocol::Hysteria2(_)
                     | OutboundProtocol::Tuic(_)
                     | OutboundProtocol::Juicity(_)
-                    | OutboundProtocol::AmneziaWireguard(_) => {
+                    | OutboundProtocol::AmneziaWireguard(_)
+                    | OutboundProtocol::Dnstt(_)
+                    | OutboundProtocol::Mtproto(_)
+                    | OutboundProtocol::Naive(_)
+                    | OutboundProtocol::Opera(_)
+                    | OutboundProtocol::Sstp(_)
+                    | OutboundProtocol::OpenVpn(_)
+                    | OutboundProtocol::Snowflake(_)
+                    | OutboundProtocol::Fluxcore(_)
+                    | OutboundProtocol::OpenRung(_) => {
                         let stream = self
                             .open_outbound(&outbound, &destination)
                             .await
@@ -4329,6 +5471,9 @@ impl Server {
                 .fall_back(fallbacks, conn, stream, buffered, peer, reason)
                 .await;
         };
+        let email = config.emails.get(account).cloned().flatten();
+        let early = buffered.len().saturating_sub(consumed);
+        let stream = self.meter_account(email.as_ref(), &tag, peer, stream, early);
         request.destination = self.restore_fake_destination(&request.destination).await;
         if request.destination.network == Network::Udp {
             return self
@@ -4337,7 +5482,7 @@ impl Server {
         }
         let mut destination = request.destination.clone();
         let mut ctx = self.new_context(id, tag, destination.clone(), peer);
-        ctx.user = config.emails.get(account).cloned().flatten();
+        ctx.user = email;
         let client = boxed(ChainedStream::new(buffered[consumed..].to_vec(), stream));
         let sniffing = self.sniffing_of(id);
         let client = self
@@ -4373,34 +5518,77 @@ impl Server {
 
     async fn handle_shadowsocks(
         self: Arc<Self>,
-        stream: zero_core::BoxStream,
+        mut stream: zero_core::BoxStream,
         peer: SocketAddr,
         id: InboundId,
         tag: Arc<str>,
         config: &zero_config::ShadowsocksInboundConfig,
+        users: Option<Result<Arc<zero_protocol::shadowsocks2022::ServerUsers>, String>>,
     ) -> Result<(), String> {
+        let email_of = |user: usize| config.users.get(user).and_then(|u| u.email.clone());
+        if config.multi_user && config.users.is_empty() {
+            // Never the password instead: see `multi_user`.
+            return Err("this Shadowsocks inbound has no account".into());
+        }
         if config.method.is_2022() {
-            let (stream, destination) =
-                within_handshake(zero_protocol::shadowsocks2022::Stream::server(
-                    stream,
-                    ss2022_method(config.method),
-                    &config.password,
-                ))
-                .await?
-                .map_err(|error| format!("reading Shadowsocks 2022 destination: {error}"))?;
+            let (stream, destination, email) = match users {
+                Some(users) => {
+                    let users = users?;
+                    let (stream, destination, user) = within_handshake(
+                        zero_protocol::shadowsocks2022::Stream::server_multi(stream, &users),
+                    )
+                    .await?
+                    .map_err(|error| format!("reading Shadowsocks 2022 destination: {error}"))?;
+                    (stream, destination, email_of(user))
+                }
+                None => {
+                    let (stream, destination) = within_handshake(
+                        zero_protocol::shadowsocks2022::Stream::server(
+                            stream,
+                            ss2022_method(config.method),
+                            &config.password,
+                        ),
+                    )
+                    .await?
+                    .map_err(|error| format!("reading Shadowsocks 2022 destination: {error}"))?;
+                    (stream, destination, config.email.clone())
+                }
+            };
+            let stream = self.meter_account(email.as_ref(), &tag, peer, boxed(stream), 0);
             return self
-                .complete_shadowsocks(boxed(stream), destination, peer, id, tag)
+                .complete_shadowsocks(stream, destination, peer, id, tag, email)
                 .await;
         }
-        let mut stream = zero_protocol::shadowsocks::Stream::new_server(
-            stream,
-            shadowsocks_method(config.method),
-            config.password.as_bytes(),
-        );
+        let method = shadowsocks_method(config.method);
+        let (stream, password, email): (zero_core::BoxStream, &str, _) = if !config.multi_user {
+            (stream, &config.password, config.email.clone())
+        } else {
+            // Whose key sealed it shows only once the first chunk's length
+            // opens; those bytes are then replayed to the stream that reads it.
+            let mut head = vec![0u8; zero_protocol::shadowsocks::identify_len(method)];
+            within_handshake(stream.read_exact(&mut head))
+                .await?
+                .map_err(|error| format!("reading Shadowsocks request: {error}"))?;
+            let passwords: Vec<&[u8]> = config
+                .users
+                .iter()
+                .map(|user| user.password.as_bytes())
+                .collect();
+            let user = zero_protocol::shadowsocks::identify_user(method, &head, &passwords)
+                .ok_or_else(|| "Shadowsocks key is not authorised".to_string())?;
+            (
+                boxed(ChainedStream::new(head, stream)),
+                &config.users[user].password,
+                email_of(user),
+            )
+        };
+        let mut stream =
+            zero_protocol::shadowsocks::Stream::new_server(stream, method, password.as_bytes());
         let (destination, _) = within_handshake(stream.read_destination())
             .await?
             .map_err(|error| format!("reading Shadowsocks destination: {error}"))?;
-        self.complete_shadowsocks(boxed(stream), destination, peer, id, tag)
+        let stream = self.meter_account(email.as_ref(), &tag, peer, boxed(stream), 0);
+        self.complete_shadowsocks(stream, destination, peer, id, tag, email)
             .await
     }
 
@@ -4411,9 +5599,11 @@ impl Server {
         peer: SocketAddr,
         id: InboundId,
         tag: Arc<str>,
+        email: Option<Arc<str>>,
     ) -> Result<(), String> {
         let mut destination = self.restore_fake_destination(&destination).await;
         let mut ctx = self.new_context(id, tag, destination.clone(), peer);
+        ctx.user = email;
         let sniffing = self.sniffing_of(id);
         let client = self
             .sniff_client(&mut ctx, &mut destination, boxed(stream), &sniffing)
@@ -4743,7 +5933,8 @@ impl Server {
                 &datagram.destination,
                 &datagram.payload,
             )
-            .await;
+            .await
+            .map(|(source, response)| (source, response.to_vec()));
         }
         if let OutboundProtocol::Juicity(juicity) = &outbound.protocol {
             let (address, port) = outbound
@@ -4759,9 +5950,18 @@ impl Server {
                 .collect::<Vec<_>>();
             let tls = outbound::tls_params(&outbound.stream, &address.host_string())
                 .ok_or_else(|| "Juicity requires ordinary certificate TLS".to_string())?;
-            return zero_transport::juicity::exchange_udp(
+            let policy = zero_transport::juicity::JuicityTlsPolicy {
+                pinned_certchain_sha256: juicity
+                    .pinned_certchain_sha256
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                allow_insecure: juicity.allow_insecure || tls.insecure,
+            };
+            return zero_transport::juicity::exchange_udp_with_policy(
                 &addrs,
                 &tls,
+                &policy,
                 &juicity.uuid,
                 &juicity.password,
                 &datagram.destination,
@@ -4793,6 +5993,35 @@ impl Server {
                 &datagram.payload,
             )
             .await;
+        }
+        if let OutboundProtocol::Socks(socks) = &outbound.protocol {
+            if !socks.http {
+                let addrs = self
+                    .resolver()
+                    .resolve_address(&socks.address, self.resolver().settings().query_strategy)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let server = addrs
+                    .into_iter()
+                    .next()
+                    .map(|ip| SocketAddr::new(ip, socks.port))
+                    .ok_or_else(|| "SOCKS5 outbound resolved to no addresses".to_string())?;
+                let auth = socks
+                    .auth
+                    .as_ref()
+                    .map(|a| zero_transport::socks_udp::Socks5Auth {
+                        username: a.username.to_string(),
+                        password: a.password.to_string(),
+                    });
+                let assoc = zero_transport::socks_udp::Socks5UdpAssociation::associate(
+                    server,
+                    auth.as_ref(),
+                )
+                .await?;
+                return assoc
+                    .exchange(&datagram.destination, &datagram.payload, Duration::from_secs(5))
+                    .await;
+            }
         }
         let stream =
             outbound::connect_with_resolver(outbound, &datagram.destination, &self.resolver())
@@ -5556,7 +6785,16 @@ impl Server {
             | OutboundProtocol::Hysteria2(_)
             | OutboundProtocol::Tuic(_)
             | OutboundProtocol::Juicity(_)
-            | OutboundProtocol::AmneziaWireguard(_) => self
+            | OutboundProtocol::AmneziaWireguard(_)
+            | OutboundProtocol::Dnstt(_)
+            | OutboundProtocol::Mtproto(_)
+            | OutboundProtocol::Naive(_)
+            | OutboundProtocol::Opera(_)
+            | OutboundProtocol::Sstp(_)
+            | OutboundProtocol::OpenVpn(_)
+            | OutboundProtocol::Snowflake(_)
+            | OutboundProtocol::Fluxcore(_)
+            | OutboundProtocol::OpenRung(_) => self
                 .open_outbound(ob, destination)
                 .await
                 .map(|s| Some(outbound::strip_response(ob, s)))
@@ -5850,6 +7088,7 @@ impl Server {
                         &candidate.stream.transport,
                         zero_config::Transport::WebSocket(_)
                             | zero_config::Transport::HttpUpgrade(_)
+                            | zero_config::Transport::WebTunnel(_)
                             | zero_config::Transport::Grpc(_)
                             | zero_config::Transport::Xhttp(_)
                     ) && matches!(&candidate.stream.security, zero_config::Security::Tls(_))
@@ -7344,6 +8583,22 @@ fn replace_outbound_endpoint(outbound: &mut zero_config::Outbound, address: Addr
             config.address = address;
             config.port = port;
         }
+        OutboundProtocol::Mtproto(config) => {
+            config.address = address;
+            config.port = port;
+        }
+        OutboundProtocol::Naive(config) => {
+            config.address = address;
+            config.port = port;
+        }
+        OutboundProtocol::Sstp(config) => {
+            config.address = address;
+            config.port = port;
+        }
+        OutboundProtocol::OpenVpn(config) => {
+            config.address = address;
+            config.port = port;
+        }
         // AmneziaWG is a UDP peer configuration. Clean-IP substitution is a
         // CDN/TCP optimization and must not rewrite its authenticated peer
         // endpoint behind the caller's back. A SOCKS5 upstream is the user's
@@ -7353,6 +8608,11 @@ fn replace_outbound_endpoint(outbound: &mut zero_config::Outbound, address: Addr
         | OutboundProtocol::Psiphon(_)
         | OutboundProtocol::Tor(_)
         | OutboundProtocol::MasterDns(_)
+        | OutboundProtocol::Dnstt(_)
+        | OutboundProtocol::Opera(_)
+        | OutboundProtocol::Snowflake(_)
+        | OutboundProtocol::Fluxcore(_)
+        | OutboundProtocol::OpenRung(_)
         | OutboundProtocol::Freedom { .. }
         | OutboundProtocol::Blackhole { .. }
         | OutboundProtocol::Loopback { .. }
@@ -7371,6 +8631,7 @@ fn preserve_stream_host(stream: &mut zero_config::StreamSettings, host: &str) {
         zero_config::Transport::Raw => {}
         zero_config::Transport::WebSocket(config)
         | zero_config::Transport::HttpUpgrade(config)
+        | zero_config::Transport::WebTunnel(config)
         | zero_config::Transport::Grpc(config)
         | zero_config::Transport::Xhttp(config) => {
             if config.host.is_none() {

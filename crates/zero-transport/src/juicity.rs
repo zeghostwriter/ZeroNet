@@ -47,17 +47,85 @@ const UDP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(5);
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// TLS verification policy specific to Juicity outbounds.
+///
+/// Verification is mandatory by default (`allow_insecure: false`). When
+/// `pinned_certchain_sha256` is non-empty, pins are parsed via
+/// [`zero_security::pin::parse_sha256_pins`] and enforced with
+/// [`zero_security::pin::PinMode::AnyInChain`] — taking precedence over
+/// `allow_insecure` and failing closed on malformed or mismatched pins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JuicityTlsPolicy {
+    /// Hex or base64 SHA-256 digests accepted for the server leaf or any
+    /// intermediate certificate in its presented chain.
+    pub pinned_certchain_sha256: Vec<String>,
+    /// Explicit opt-in to disable certificate verification when no pins are set.
+    pub allow_insecure: bool,
+}
+
+impl JuicityTlsPolicy {
+    /// Build a policy pinning one or more certificate/chain SHA-256 digests.
+    pub fn pinned<I, S>(pins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            pinned_certchain_sha256: pins.into_iter().map(Into::into).collect(),
+            allow_insecure: false,
+        }
+    }
+
+    /// Build a policy explicitly opting into insecure TLS verification.
+    pub fn insecure(allow_insecure: bool) -> Self {
+        Self {
+            pinned_certchain_sha256: Vec::new(),
+            allow_insecure,
+        }
+    }
+
+    /// Append a stable discriminator so pooled QUIC connections never share
+    /// across distinct pinning or `allow_insecure` choices.
+    fn pool_discriminator(&self) -> String {
+        let mut out = format!("insecure={};pins=", self.allow_insecure);
+        for pin in &self.pinned_certchain_sha256 {
+            out.push_str(pin.trim());
+            out.push(',');
+        }
+        out
+    }
+}
+
+/// Apply [`JuicityTlsPolicy`] onto `tls` and force ALPN to `h3`.
+pub fn apply_tls_policy(
+    tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
+) -> Result<zero_security::TlsParams, String> {
+    let mut tls = tls.clone();
+    tls.alpn = vec![b"h3".to_vec()];
+    let pin_policy = zero_security::pin::PinPolicy::from_options(
+        &policy.pinned_certchain_sha256,
+        zero_security::pin::PinMode::AnyInChain,
+        policy.allow_insecure,
+    )
+    .map_err(|error| format!("Juicity TLS pin policy: {error}"))?;
+    pin_policy
+        .apply_to_tls(&mut tls)
+        .map_err(|error| format!("Juicity TLS pin verifier: {error}"))?;
+    Ok(tls)
+}
+
 /// Build a QUIC client endpoint and the TLS parameters to dial with. ALPN is
 /// forced to `h3`, which is the only protocol a Juicity server offers.
 fn tls_client_config(
     addrs: &[SocketAddr],
     tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
 ) -> Result<(h3_quinn::quinn::Endpoint, zero_security::TlsParams), String> {
     if addrs.is_empty() {
         return Err("Juicity has no resolved endpoint".into());
     }
-    let mut tls = tls.clone();
-    tls.alpn = vec![b"h3".to_vec()];
+    let tls = apply_tls_policy(tls, policy)?;
     let rustls = zero_security::try_client_config(&tls)
         .map_err(|error| format!("Juicity TLS configuration: {error}"))?;
     let crypto = h3_quinn::quinn::crypto::rustls::QuicClientConfig::try_from((*rustls).clone())
@@ -81,11 +149,16 @@ fn tls_client_config(
 async fn connect_quic(
     addrs: &[SocketAddr],
     tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
 ) -> Result<(h3_quinn::quinn::Endpoint, h3_quinn::quinn::Connection), String> {
-    let (endpoint, tls) = tls_client_config(addrs, tls)?;
-    let connection =
-        crate::relay::connect_quic_endpoint(&endpoint, addrs, &tls.server_name, "Juicity QUIC")
-            .await?;
+    let (endpoint, tls) = tls_client_config(addrs, tls, policy)?;
+    let connection = crate::relay::connect_quic_endpoint(
+        &endpoint,
+        addrs,
+        &tls.server_name,
+        "Juicity QUIC",
+    )
+    .await?;
     Ok((endpoint, connection))
 }
 
@@ -209,14 +282,17 @@ async fn read_address(stream: &mut h3_quinn::quinn::RecvStream) -> Result<Destin
 async fn pooled(
     addrs: &[SocketAddr],
     tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
     uuid: &[u8; 16],
     password: &str,
 ) -> Result<(String, std::sync::Arc<crate::quic_pool::Pooled>), String> {
     let mut secret = uuid.to_vec();
     secret.extend_from_slice(password.as_bytes());
+    secret.push(0);
+    secret.extend_from_slice(policy.pool_discriminator().as_bytes());
     let key = crate::quic_pool::key("juicity", addrs, tls, &secret);
     let pooled = crate::quic_pool::get(&key, || async {
-        let (endpoint, connection) = connect_quic(addrs, tls).await?;
+        let (endpoint, connection) = connect_quic(addrs, tls, policy).await?;
         authenticate(&connection, uuid, password).await?;
         Ok((endpoint, connection))
     })
@@ -229,6 +305,7 @@ async fn pooled(
 async fn open_bi(
     addrs: &[SocketAddr],
     tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
     uuid: &[u8; 16],
     password: &str,
 ) -> Result<
@@ -241,7 +318,7 @@ async fn open_bi(
 > {
     let mut opened = None;
     for attempt in 0..2 {
-        let (key, pooled) = pooled(addrs, tls, uuid, password).await?;
+        let (key, pooled) = pooled(addrs, tls, policy, uuid, password).await?;
         match pooled.connection.open_bi().await {
             Ok(pair) => {
                 opened = Some((pooled.stream_guard(), pair));
@@ -258,7 +335,8 @@ async fn open_bi(
     Ok((guard, send, recv))
 }
 
-/// Open an authenticated Juicity TCP stream to `destination`.
+/// Open an authenticated Juicity TCP stream to `destination` with default
+/// mandatory certificate verification.
 pub async fn connect(
     addrs: &[SocketAddr],
     tls: &zero_security::TlsParams,
@@ -266,10 +344,27 @@ pub async fn connect(
     password: &str,
     destination: &Destination,
 ) -> Result<BoxStream, String> {
+    let policy = JuicityTlsPolicy {
+        pinned_certchain_sha256: Vec::new(),
+        allow_insecure: tls.insecure,
+    };
+    connect_with_policy(addrs, tls, &policy, uuid, password, destination).await
+}
+
+/// Open an authenticated Juicity TCP stream using explicit pinning and
+/// `allow_insecure` policy.
+pub async fn connect_with_policy(
+    addrs: &[SocketAddr],
+    tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
+    uuid: &[u8; 16],
+    password: &str,
+    destination: &Destination,
+) -> Result<BoxStream, String> {
     if destination.network != zero_core::Network::Tcp {
         return Err("Juicity stream connect requires a TCP destination".into());
     }
-    let (guard, mut send, recv) = open_bi(addrs, tls, uuid, password).await?;
+    let (guard, mut send, recv) = open_bi(addrs, tls, policy, uuid, password).await?;
     // `[network=1][addr]`. The header goes out on its own, which both avoids
     // the deadlock where the target speaks first and matches the reference's
     // 100 ms "flush the header even with no payload" timer.
@@ -306,6 +401,24 @@ pub async fn exchange_udp(
     destination: &Destination,
     payload: &[u8],
 ) -> Result<(Destination, Vec<u8>), String> {
+    let policy = JuicityTlsPolicy {
+        pinned_certchain_sha256: Vec::new(),
+        allow_insecure: tls.insecure,
+    };
+    exchange_udp_with_policy(addrs, tls, &policy, uuid, password, destination, payload).await
+}
+
+/// Exchange one Juicity UDP datagram using explicit pinning and
+/// `allow_insecure` policy.
+pub async fn exchange_udp_with_policy(
+    addrs: &[SocketAddr],
+    tls: &zero_security::TlsParams,
+    policy: &JuicityTlsPolicy,
+    uuid: &[u8; 16],
+    password: &str,
+    destination: &Destination,
+    payload: &[u8],
+) -> Result<(Destination, Vec<u8>), String> {
     if destination.network != zero_core::Network::Udp {
         return Err("Juicity packet exchange requires a UDP destination".into());
     }
@@ -322,7 +435,7 @@ pub async fn exchange_udp(
     request.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     request.extend_from_slice(payload);
 
-    let (guard, mut send, mut recv) = open_bi(addrs, tls, uuid, password).await?;
+    let (guard, mut send, mut recv) = open_bi(addrs, tls, policy, uuid, password).await?;
     let exchange = async {
         send.write_all(&request)
             .await
@@ -381,5 +494,155 @@ mod tests {
         let long = "a".repeat(256);
         let destination = Destination::tcp(zero_core::Address::domain(long), 443);
         assert!(encode_address(&destination).is_err());
+    }
+
+    const TEST_CERT_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-cert.pem");
+    const TEST_KEY_PEM: &[u8] =
+        include_bytes!("../../zero-runtime/tests/fixtures/loopback-key.pem");
+
+    fn test_leaf_der() -> rustls::pki_types::CertificateDer<'static> {
+        use rustls::pki_types::pem::PemObject;
+        rustls::pki_types::CertificateDer::from_pem_slice(TEST_CERT_PEM).unwrap()
+    }
+
+    async fn spawn_juicity_loopback(
+        expected_uuid: [u8; 16],
+        expected_password: String,
+    ) -> SocketAddr {
+        let mut server_tls =
+            (*zero_security::server::server_config(TEST_CERT_PEM, TEST_KEY_PEM, &["h3".into()])
+                .unwrap())
+            .clone();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_srv = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let endpoint = quinn::Endpoint::server(quic_srv, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let pw = expected_password.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let Ok(mut auth_stream) = conn.accept_uni().await else {
+                        return;
+                    };
+                    let mut auth = [0u8; 50];
+                    if auth_stream.read_exact(&mut auth).await.is_err() {
+                        return;
+                    }
+                    let mut token = [0u8; 32];
+                    conn.export_keying_material(&mut token, &expected_uuid, pw.as_bytes())
+                        .unwrap();
+                    if auth[0] != VERSION
+                        || auth[1] != AUTHENTICATE
+                        || &auth[2..18] != expected_uuid.as_slice()
+                        || &auth[18..50] != token.as_slice()
+                    {
+                        return;
+                    }
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let mut net = [0u8; 1];
+                        if recv.read_exact(&mut net).await.is_err() || net[0] != NETWORK_TCP {
+                            continue;
+                        }
+                        if read_address(&mut recv).await.is_err() {
+                            continue;
+                        }
+                        let mut buf = [0u8; 64];
+                        if let Ok(Some(n)) = recv.read(&mut buf).await {
+                            let _ = send.write_all(&buf[..n]).await;
+                            let _ = send.finish();
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn juicity_pin_policy_enforces_pin_and_default_verification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let uuid = [0x11u8; 16];
+        let password = "juicity-secret".to_string();
+        let addr = spawn_juicity_loopback(uuid, password.clone()).await;
+        let dst = Destination::tcp(zero_core::Address::domain("example.com"), 443);
+        let base_tls = zero_security::TlsParams::new("zray.test");
+        let leaf_pin = zero_security::pin::cert_sha256(&test_leaf_der());
+        let hex_pin = leaf_pin
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        // 1. Default policy rejects untrusted self-signed cert.
+        assert!(connect_with_policy(
+            &[addr],
+            &base_tls,
+            &JuicityTlsPolicy::default(),
+            &uuid,
+            &password,
+            &dst,
+        )
+        .await
+        .is_err());
+
+        // 2. Malformed pin fails closed.
+        assert!(connect_with_policy(
+            &[addr],
+            &base_tls,
+            &JuicityTlsPolicy::pinned(["not-a-valid-pin"]),
+            &uuid,
+            &password,
+            &dst,
+        )
+        .await
+        .is_err());
+
+        // 3. Mismatched pin fails even if allow_insecure is true.
+        let mismatch = JuicityTlsPolicy {
+            pinned_certchain_sha256: vec!["00".repeat(32)],
+            allow_insecure: true,
+        };
+        assert!(connect_with_policy(&[addr], &base_tls, &mismatch, &uuid, &password, &dst)
+            .await
+            .is_err());
+
+        // 4. Matching pin succeeds and transfers bytes end-to-end.
+        let mut s = connect_with_policy(
+            &[addr],
+            &base_tls,
+            &JuicityTlsPolicy::pinned([hex_pin]),
+            &uuid,
+            &password,
+            &dst,
+        )
+        .await
+        .expect("matching pin should connect");
+        s.write_all(b"pinned-ok").await.unwrap();
+        let mut back = [0u8; 9];
+        s.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"pinned-ok");
+
+        // 5. Explicit allow_insecure succeeds when no pins are set.
+        let mut s2 = connect_with_policy(
+            &[addr],
+            &base_tls,
+            &JuicityTlsPolicy::insecure(true),
+            &uuid,
+            &password,
+            &dst,
+        )
+        .await
+        .expect("explicit allow_insecure should connect");
+        s2.write_all(b"insecure!").await.unwrap();
+        let mut back2 = [0u8; 9];
+        s2.read_exact(&mut back2).await.unwrap();
+        assert_eq!(&back2, b"insecure!");
+
+        crate::quic_pool::close_all_to(addr);
     }
 }

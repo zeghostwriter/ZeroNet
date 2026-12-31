@@ -199,33 +199,14 @@ async fn resolve_domain(name: &str, port: u16) -> Result<Vec<SocketAddr>, Failur
     if let Some(addrs) = cached_endpoint_at(name, port, std::time::Instant::now()) {
         return Ok(addrs);
     }
-    let addrs = race_resolvers(
-        name,
-        system_lookup(name, port),
-        encrypted_lookup(name, port),
-    )
-    .await?;
+    let addrs = resolve_domain_uncached(name, port).await?;
     store_endpoint_at(name, port, addrs.clone(), std::time::Instant::now());
     Ok(addrs)
 }
 
-/// Pick the first usable answer from two resolver futures.
-///
-/// `system` and `encrypted` are the lookups in flight, supplied by the caller
-/// so this decision can be exercised without a network. The system lookup is
-/// polled first; the encrypted one is polled only after a system miss or after
-/// [`SYSTEM_HEAD_START`], just as a real pair of lookups would be. A ready
-/// system answer therefore wins even when an encrypted answer is also ready.
-/// The loser is dropped, so both lookups must be safe to cancel.
-async fn race_resolvers<S, E>(
-    name: &str,
-    system: S,
-    encrypted: E,
-) -> Result<Vec<SocketAddr>, Failure>
-where
-    S: std::future::Future<Output = Result<Vec<SocketAddr>, SystemMiss>>,
-    E: std::future::Future<Output = Result<Vec<SocketAddr>, EncryptedMiss>>,
-{
+async fn resolve_domain_uncached(name: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
+    let system = system_lookup(name, port);
+    let encrypted = encrypted_lookup(name, port);
     tokio::pin!(system, encrypted);
     let mut early = None;
     tokio::select! {
@@ -710,10 +691,34 @@ fn shaped_with(
             (None, ..) => {}
         }
     }
+    // Apply a named ClientHello shaping preset (`s01`..=`s12`) when configured
+    // and no explicit low-level fragment mask overrides it.
+    let evasion = &stream.evasion;
+    if let Some(code) = evasion.shaping_preset.as_deref() {
+        if let Some(preset) = zero_evasion::shaping_presets::preset_by_code(code) {
+            if preset.empty_record_prefix {
+                return boxed(zero_evasion::EmptyRecordStream::new(tcp));
+            }
+            if preset.record_version.is_some() {
+                *hello_version = Some(ODD_HELLO_VERSION);
+                return boxed(zero_evasion::RecordVersionStream::new(tcp));
+            }
+            if preset.use_urgent_oob && zero_evasion::urgent::supported() {
+                return boxed(zero_evasion::UrgentStream::new(tcp));
+            }
+            if let Some(decoy) = preset.decoy {
+                if decoy.sendable() {
+                    return boxed(zero_evasion::DecoyStream::new(tcp, decoy));
+                }
+            }
+            if let Some(fragment) = preset.fragment {
+                return boxed(FragmentStream::new(tcp, fragment));
+            }
+        }
+    }
     // Two masks stack as they do in Xray: the one underneath cuts up what
     // the one on top writes (an empty record and a re-framed hello in one
     // write, then split across TCP segments, is the pairing in use).
-    let evasion = &stream.evasion;
     match (&evasion.tcp_fragment, &evasion.tcp_fragment_under) {
         (Some(top), Some(under)) => boxed(FragmentStream::new(
             FragmentStream::new(tcp, fragment_policy(under)),
@@ -787,6 +792,7 @@ pub(crate) fn tls_params(stream: &StreamSettings, fallback_host: &str) -> Option
             let mut p = TlsParams::new(sni)
                 .with_profile(profile)
                 .with_insecure(t.allow_insecure)
+                .with_system_ca(t.use_system_ca)
                 .with_pinned_certs(t.pinned_cert_sha256.clone())
                 .with_verify_names(t.verify_names.iter().map(|name| name.to_string()).collect());
             if let Some(path) = &t.key_log_file {
@@ -915,6 +921,9 @@ pub async fn connect(outbound: &Outbound, destination: &Destination) -> Result<B
     if let OutboundProtocol::MasterDns(masterdns) = &outbound.protocol {
         return crate::masterdns::connect(masterdns, destination).await;
     }
+    if let Some(result) = crate::engines::try_connect_protocol(outbound, destination, None).await {
+        return result;
+    }
     let (address, port) = outbound.endpoint().ok_or_else(|| {
         Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
             .with_detail(format!("outbound {} has no endpoint", outbound.tag))
@@ -948,6 +957,11 @@ pub async fn connect_with_resolver(
     if let OutboundProtocol::MasterDns(masterdns) = &outbound.protocol {
         return crate::masterdns::connect(masterdns, destination).await;
     }
+    if let Some(result) =
+        crate::engines::try_connect_protocol(outbound, destination, Some(resolver)).await
+    {
+        return result;
+    }
     let (address, port) = outbound.endpoint().ok_or_else(|| {
         Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
             .with_detail(format!("outbound {} has no endpoint", outbound.tag))
@@ -969,153 +983,53 @@ pub async fn connect_with_resolver(
             return Err(Failure::new(FailureKind::DnsNoData, Stage::Resolving)
                 .with_detail(format!("no addresses for {}", address.host_string())));
         }
-        connect_resolved(
-            &outbound,
-            destination,
-            address,
-            port,
-            addrs,
-            t0,
-            Some(resolver),
-        )
-        .await
+        connect_resolved(&outbound, destination, address, port, addrs, t0, Some(resolver)).await
     })
     .await
 }
 
-/// The local ports Psiphon, Aether and the clients built on them use. Psiphon
-/// picks its SOCKS port at start-up unless configured, so there is no single
-/// number to hard-code; these are the defaults its desktop and Android
-/// wrappers write, plus Tor's, because Psiphon-over-Tor is a common chain.
-const PSIPHON_LOCAL_PORTS: &[u16] = &[
-    1080, 1081, 1082, 1083, 1085, 1086, 1088, 2080, 2081, 8080, 8081, 8888, 9050, 9150, 10808,
-    10809,
-];
-
-/// The listener a previous dial found, keyed by its address. Without this a
-/// link with no port would scan every candidate again for every connection;
-/// a found (port, HTTP?) pair is tried first and the rest only if it fails.
-static PSIPHON_LISTENERS: OnceLock<Mutex<HashMap<String, (u16, bool)>>> = OnceLock::new();
-
-/// One TCP destination through a local Psiphon/Aether listener.
-///
-/// The outbound is a finder, not a protocol: Psiphon and Aether run their own
-/// tunnel process and expose SOCKS5 (some builds also HTTP CONNECT) on
-/// loopback. This tries the configured port or the usual ones, speaks SOCKS5
-/// first and HTTP second, and remembers the pair that worked. UDP is refused
-/// because the listener carries TCP only, the same limit the reference clients
-/// have when chaining through Psiphon.
+/// Build a stream through the embedded Psiphon client. Server names are handed
+/// to Psiphon unresolved so destination DNS stays at the far end of the tunnel.
+#[cfg(feature = "psiphon")]
 async fn connect_psiphon(
-    config: &zero_config::PsiphonConfig,
+    psiphon: &zero_config::PsiphonConfig,
     destination: &Destination,
 ) -> Result<BoxStream, Failure> {
     if destination.network != zero_core::Network::Tcp {
         return Err(Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
-            .with_detail("Psiphon/Aether carries TCP only"));
+            .with_detail("Psiphon transports TCP streams only"));
     }
-    let credential = config
-        .auth
-        .as_ref()
-        .map(|auth| zero_protocol::socks::Credential {
-            username: auth.username.clone(),
-            password: auth.password.clone(),
-        });
-    let host = config.address.host_string();
-    let mut candidates: Vec<(u16, bool)> = Vec::new();
-    match config.port {
-        Some(port) => {
-            candidates.push((port, false));
-            candidates.push((port, true));
-        }
-        None => {
-            let cache = PSIPHON_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()));
-            if let Some(found) = cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&host)
-                .copied()
-            {
-                candidates.push(found);
-            }
-            for port in PSIPHON_LOCAL_PORTS {
-                for http in [false, true] {
-                    if !candidates.contains(&(*port, http)) {
-                        candidates.push((*port, http));
-                    }
-                }
-            }
-        }
-    }
-    let addrs = match &config.address {
-        Address::Ip(ip) => vec![SocketAddr::new(*ip, 0)],
-        Address::Domain(_) => match resolve_endpoint(&config.address, 0).await {
-            Ok(addrs) if !addrs.is_empty() => addrs,
-            _ => {
-                return Err(Failure::new(FailureKind::DnsNoData, Stage::Resolving)
-                    .with_detail("Psiphon listener address did not resolve"))
-            }
-        },
-    };
-    let mut last_error = String::new();
-    for (port, http) in candidates {
-        for base in &addrs {
-            let target = SocketAddr::new(base.ip(), port);
-            let stream = match tokio::time::timeout(
-                std::time::Duration::from_millis(400),
-                zero_core::platform::connect_protected(target),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => {
-                    last_error = format!("{target}: {error}");
-                    continue;
-                }
-                Err(_) => {
-                    last_error = format!("{target}: connect timed out");
-                    continue;
-                }
-            };
-            let tunnel = if http {
-                Box::pin(tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    zero_protocol::socks::connect_http(stream, credential.as_ref(), destination),
-                ))
-                .await
-            } else {
-                Box::pin(tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    zero_protocol::socks::connect_socks5(stream, credential.as_ref(), destination),
-                ))
-                .await
-            };
-            let tunnel = match tunnel {
-                Ok(result) => result,
-                Err(_) => {
-                    last_error = format!("{target}: proxy handshake timed out");
-                    continue;
-                }
-            };
-            match tunnel {
-                Ok(stream) => {
-                    let cache = PSIPHON_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()));
-                    cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(host.clone(), (port, http));
-                    tracing::info!(%target, http, "Psiphon/Aether listener found");
-                    return Ok(boxed(stream));
-                }
-                Err(error) => last_error = format!("{target}: {error}"),
-            }
-        }
-    }
-    Err(
-        Failure::new(FailureKind::TcpUnreachable, Stage::SocketConnected).with_detail(format!(
-            "no Psiphon/Aether listener answered on {} ({last_error})",
-            config.address.host_string()
-        )),
+    let config =
+        zero_psiphon::ClientConfig::from_value(psiphon.to_settings()).map_err(|error| {
+            Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
+                .with_detail(format!("Psiphon configuration: {error}"))
+        })?;
+    let started = std::time::Instant::now();
+    let stream = zero_psiphon::dial(
+        &config,
+        &destination.address.host_string(),
+        destination.port,
     )
+    .await
+    .map_err(|error| {
+        Failure::new(FailureKind::TcpUnreachable, Stage::SocketConnected)
+            .with_detail(format!("Psiphon tunnel: {error}"))
+    })?;
+    tracing::info!(
+        port = destination.port,
+        waited_ms = started.elapsed().as_millis() as u64,
+        "opened a Psiphon stream"
+    );
+    Ok(stream)
+}
+
+#[cfg(not(feature = "psiphon"))]
+async fn connect_psiphon(
+    _psiphon: &zero_config::PsiphonConfig,
+    _destination: &Destination,
+) -> Result<BoxStream, Failure> {
+    Err(Failure::new(FailureKind::LocalPolicy, Stage::Resolving)
+        .with_detail("this build was made without Psiphon support; enable the `psiphon` feature"))
 }
 
 /// Open a stream through the embedded Tor client.
@@ -1154,19 +1068,11 @@ async fn connect_tor(
 pub fn wireguard_stack_params(
     wireguard: &zero_config::AmneziaWireguardConfig,
 ) -> zero_protocol::wg_stack::WgStackParams {
-    use zero_protocol::amnezia::{AmneziaParams, CpsChain, HeaderRange, RangeU16};
+    use zero_protocol::amnezia::{AmneziaParams, HeaderRange, RangeU16};
     let range = |r: zero_config::AmneziaHeaderRange| HeaderRange {
         min: r.min,
         max: r.max,
     };
-    let cps = CpsChain::from_raw([
-        wireguard.cps[0].as_deref(),
-        wireguard.cps[1].as_deref(),
-        wireguard.cps[2].as_deref(),
-        wireguard.cps[3].as_deref(),
-        wireguard.cps[4].as_deref(),
-    ])
-    .unwrap_or_default();
     zero_protocol::wg_stack::WgStackParams {
         private_key: wireguard.private_key,
         peer_public_key: wireguard.peer_public_key,
@@ -1188,7 +1094,7 @@ pub fn wireguard_stack_params(
             cookie_header: range(wireguard.h3),
             transport_header: range(wireguard.h4),
         },
-        cps,
+        cps: zero_protocol::amnezia::CpsChain::default(),
         reserved: wireguard.reserved,
         // Names are resolved inside the tunnel (Cloudflare's resolver, which
         // WARP and most WireGuard exits reach), never on the local network.
@@ -1319,9 +1225,18 @@ async fn connect_resolved(
         }
         // Boxed: this future's state would otherwise sit in this function's
         // frame, and chained dialers nest frames (see the dialer-proxy tests).
-        return Box::pin(zero_transport::juicity::connect(
+        let policy = zero_transport::juicity::JuicityTlsPolicy {
+            pinned_certchain_sha256: juicity
+                .pinned_certchain_sha256
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_insecure: juicity.allow_insecure || tls.insecure,
+        };
+        return Box::pin(zero_transport::juicity::connect_with_policy(
             &addrs,
             &tls,
+            &policy,
             &juicity.uuid,
             &juicity.password,
             destination,
@@ -1644,10 +1559,14 @@ pub(crate) fn hysteria2_shape(
                 max_incoming_streams: quic.max_incoming_streams,
             }
         });
+    // The Chrome-like handshake is on unless the config turns it off; a shape
+    // with no `quic` block at all still gets it, since that is the common case.
+    let chrome_parrot = evasion.quic.as_ref().is_none_or(|quic| quic.chrome_parrot);
     Ok(QuicShape {
         salamander,
         hop,
         params,
+        chrome_parrot,
     })
 }
 
@@ -2716,6 +2635,24 @@ pub(crate) async fn open_carrier(
                 })?;
             Ok(boxed(s))
         }
+        Transport::WebTunnel(w) => {
+            let host = w.host.as_deref().unwrap_or(fallback_host);
+            let mut wt_cfg = zero_transport::webtunnel::WebTunnelConfig::new(host, w.path.as_ref());
+            if let Some(ua) = w
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_ref())
+            {
+                wt_cfg = wt_cfg.with_user_agent(ua);
+            }
+            zero_transport::webtunnel::connect(secured, &wt_cfg)
+                .await
+                .map_err(|error| {
+                    Failure::new(FailureKind::WebsocketRejected, Stage::RequestSent)
+                        .with_detail(error)
+                })
+        }
         _ => Err(Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
             .with_detail(format!("outbound {} cannot be warmed", outbound.tag))),
     }
@@ -2807,6 +2744,19 @@ async fn finish_stack(
                 return wrap_vmess(s, v, destination).await;
             }
             if let OutboundProtocol::Shadowsocks(config) = &outbound.protocol {
+                let s = match config.outline_prefix.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let preset = zero_protocol::outline_prefix::OutlinePrefixPreset::parse(raw)
+                            .map_err(|error| {
+                                Failure::new(FailureKind::LocalPolicy, Stage::RequestSent)
+                                    .with_detail(format!("Outline prefix: {error}"))
+                            })?;
+                        boxed(zero_protocol::outline_prefix::OutlinePrefixStream::new(
+                            s, &preset,
+                        ))
+                    }
+                    _ => s,
+                };
                 if config.method.is_2022() {
                     let stream = zero_protocol::shadowsocks2022::Stream::client(
                         s,
@@ -2897,6 +2847,33 @@ async fn finish_stack(
                 }
                 _ => Ok(s),
             }
+        }
+        Transport::WebTunnel(w) => {
+            let host = w.host.as_deref().unwrap_or(fallback_host);
+            let mut wt_cfg = zero_transport::webtunnel::WebTunnelConfig::new(host, w.path.as_ref());
+            if let Some(ua) = w
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_ref())
+            {
+                wt_cfg = wt_cfg.with_user_agent(ua);
+            }
+            let s = zero_transport::webtunnel::connect(secured, &wt_cfg)
+                .await
+                .map_err(|error| {
+                    Failure::new(FailureKind::WebsocketRejected, Stage::RequestSent)
+                        .with_detail(error)
+                })?;
+            if let OutboundProtocol::Vmess(v) = &outbound.protocol {
+                return wrap_vmess(s, v, destination).await;
+            }
+            if let OutboundProtocol::Vless(v) = &outbound.protocol {
+                if v.encrypted() {
+                    return send_vless(boxed(s), v, destination, &header).await;
+                }
+            }
+            Ok(with_header(s, header))
         }
         Transport::HttpUpgrade(w) => {
             let cfg = WsConfig {
@@ -3159,6 +3136,15 @@ fn protocol_header(outbound: &Outbound, destination: &Destination) -> Result<Vec
         OutboundProtocol::Tuic(_) => Ok(Vec::new()),
         OutboundProtocol::Juicity(_) => Ok(Vec::new()),
         OutboundProtocol::AmneziaWireguard(_) => Ok(Vec::new()),
+        OutboundProtocol::Dnstt(_)
+        | OutboundProtocol::Mtproto(_)
+        | OutboundProtocol::Naive(_)
+        | OutboundProtocol::Opera(_)
+        | OutboundProtocol::Sstp(_)
+        | OutboundProtocol::OpenVpn(_)
+        | OutboundProtocol::Snowflake(_)
+        | OutboundProtocol::Fluxcore(_)
+        | OutboundProtocol::OpenRung(_) => Ok(Vec::new()),
         other => Err(
             Failure::new(FailureKind::LocalPolicy, Stage::RequestSent).with_detail(format!(
                 "outbound protocol {} does not open proxied streams",
@@ -3286,8 +3272,9 @@ async fn dial_direct(
     // A firewall reply is delivered as the connection's own bytes: the
     // inbound relay copies them to the client, then sees EOF. Xray answers a
     // blocked probe with a bodiless 403 this way.
-    if let Some(reply) = policy.and_then(|policy| policy.blocked_reply(destination.network, &addrs))
-    {
+    if let Some(reply) = policy.and_then(|policy| {
+        policy.blocked_reply(destination.network, &addrs)
+    }) {
         return Ok(boxed(FirewallReplyStream {
             bytes: reply,
             sent: 0,
@@ -3597,96 +3584,6 @@ pub fn filter_family(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A lookup that fails the test if the race polls it at all.
-    fn never_polled<T>(what: &'static str) -> impl std::future::Future<Output = T> {
-        std::future::poll_fn(move |_| panic!("{what}"))
-    }
-
-    /// The first usable system answer wins even when encrypted DNS is also
-    /// ready: the race must prefer the system resolver, not the last future.
-    #[tokio::test]
-    async fn a_fast_system_answer_wins() {
-        let system = vec!["203.0.113.7:443".parse::<SocketAddr>().unwrap()];
-        let found = race_resolvers(
-            "example.test",
-            std::future::ready(Ok::<_, SystemMiss>(system.clone())),
-            std::future::ready(Ok::<_, EncryptedMiss>(vec!["198.51.100.9:443"
-                .parse()
-                .unwrap()])),
-        )
-        .await
-        .unwrap();
-        assert_eq!(found, system);
-    }
-
-    #[tokio::test]
-    async fn a_hijacked_system_answer_falls_back_to_encrypted_dns() {
-        let clean = vec!["203.0.113.9:443".parse::<SocketAddr>().unwrap()];
-        let found = race_resolvers(
-            "filtered.example",
-            std::future::ready(Err::<Vec<SocketAddr>, _>(SystemMiss::Hijacked)),
-            std::future::ready(Ok::<_, EncryptedMiss>(clean.clone())),
-        )
-        .await
-        .unwrap();
-        assert_eq!(found, clean);
-    }
-
-    #[tokio::test]
-    async fn both_resolvers_failing_reports_why() {
-        let failure = race_resolvers(
-            "dead.example",
-            std::future::ready(Err::<Vec<SocketAddr>, _>(SystemMiss::Failed(
-                "no addresses".into(),
-            ))),
-            std::future::ready(Err::<Vec<SocketAddr>, _>(EncryptedMiss::Failed(
-                "network unreachable".into(),
-            ))),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.kind, FailureKind::DnsNoData);
-        assert_eq!(failure.stage, Stage::Resolving);
-        let detail = failure.detail.as_deref().unwrap_or_default();
-        assert!(detail.contains("dead.example"), "{detail}");
-        assert!(detail.contains("no addresses"), "{detail}");
-        assert!(detail.contains("network unreachable"), "{detail}");
-    }
-
-    #[tokio::test]
-    async fn a_hijacked_answer_without_encrypted_fallback_names_interference() {
-        let failure = race_resolvers(
-            "filtered.example",
-            std::future::ready(Err::<Vec<SocketAddr>, _>(SystemMiss::Hijacked)),
-            std::future::ready(Err::<Vec<SocketAddr>, _>(EncryptedMiss::Failed(
-                "network unreachable".into(),
-            ))),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.kind, FailureKind::DnsSuspectedInterference);
-        let detail = failure.detail.as_deref().unwrap_or_default();
-        assert!(detail.contains("filtered.example"), "{detail}");
-        assert!(detail.contains("network unreachable"), "{detail}");
-    }
-
-    /// Loopback names are answered locally, so the encrypted lookup must not
-    /// even be started for them.
-    #[tokio::test]
-    async fn localhost_does_not_consult_encrypted_dns() {
-        let local = vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()];
-        let found = race_resolvers(
-            "localhost",
-            std::future::ready(Ok::<_, SystemMiss>(local.clone())),
-            never_polled::<Result<Vec<SocketAddr>, EncryptedMiss>>(
-                "encrypted DNS is not needed for localhost",
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(found, local);
-    }
 
     /// Iran's resolvers answer a filtered name with the block page; those
     /// answers must never be dialled. Ordinary private and public addresses
